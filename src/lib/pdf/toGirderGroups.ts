@@ -103,7 +103,9 @@ function hungSupport(t: PdfTruss, load: number, chord: 'TC' | 'BC' | null): PdfS
   const sameChord = chord ? ends.filter((s) => s.chord === chord) : [];
   // no end on that chord pushes down: a hung end on it that only pulls (a hip jack) is the one the load comes from
   const pulling = sameChord.length === 0 && chord ? t.supports.filter((s) => isUpliftHungEnd(s) && s.chord === chord) : [];
-  const pool = sameChord.length > 0 ? sameChord : pulling.length > 0 ? pulling : ends;
+  // a load with no chord on the sheet (a girder sheet without chord information): a hip jack hangs from its top chord
+  const onTop = !chord ? [...ends, ...t.supports.filter(isUpliftHungEnd)].filter((s) => s.chord === 'TC') : [];
+  const pool = sameChord.length > 0 ? sameChord : pulling.length > 0 ? pulling : onTop.length > 0 ? onTop : ends;
   if (pool.length === 0) return null;
   return pool.reduce((best, s) => (Math.abs((s.down as number) - load) < Math.abs((best.down as number) - load) ? s : best));
 }
@@ -143,9 +145,18 @@ export function pdfToGirderGroups(job: PdfJob, links: LayoutLinks): GirderGroup[
     };
 
     // one hanger line per hanger load; the carried truss comes from the layout
+    // Two trusses at one position (one each side of the girder) carry one load each: a link serves one load before
+    // another load of that position takes the same link again (a truss hung from both chords has a top and a bottom load).
+    const taken = new Set<unknown>();
+    const linkFor = (h: { position: number }) => {
+      const near = links.connections.filter((c) => c.girder === gLabel && Math.abs(c.position - h.position) <= 0.5);
+      const link = near.find((c) => !taken.has(c)) ?? near[0] ?? links.connections.find((c) => c.girder === gLabel && Math.abs(c.position - h.position) <= 1);
+      if (link) taken.add(link);
+      return link;
+    };
     const rows = g.hangerLoads
       // the top chord load and the bottom chord load of one truss can sit up to an inch apart on the sheet
-      .map((h) => ({ h, link: links.connections.find((c) => c.girder === gLabel && Math.abs(c.position - h.position) <= 0.5) ?? links.connections.find((c) => c.girder === gLabel && Math.abs(c.position - h.position) <= 1) }))
+      .map((h) => ({ h, link: linkFor(h) }))
       .filter((r) => r.link);
     // A truss hung from both chords at a bottom chord load also loads the top chord there. When the girder sheet has no
     // top chord load at that position but one close by, the program added the two top chord loads and put the sum at

@@ -90,7 +90,9 @@ function readChords(lines: string[]): {
   for (const l of lines) for (const m of l.matchAll(CHORD_PIECE)) pieces.push({ a: m[1], b: m[2], load: Math.abs(Number(m[3])) });
   const loads = [...new Set(pieces.map((p) => p.load).filter((v) => v > 0))].sort((x, y) => x - y);
   const none = () => null;
-  if (rows.length === 0 || loads.length < 2) return { top: [], bottom: [], chordOf: none, specAt: none };
+  // no chord forces to tell the chords apart: the lumber rows are all there is (the deepest stands for the chord)
+  if (rows.length > 0 && loads.length < 2) return { top: rows, bottom: rows, chordOf: none, specAt: none };
+  if (rows.length === 0) return { top: [], bottom: [], chordOf: none, specAt: none };
   const near = (v: number, ref: number) => Math.abs(v - ref) <= ref * 0.2;
   const nodes = (ref: number) => new Set(pieces.filter((p) => near(p.load, ref)).flatMap((p) => [p.a, p.b]));
   // The load of the bottom chord: the plates table types each joint ("G  BMV1+p": B = bottom chord, T = top chord), so the

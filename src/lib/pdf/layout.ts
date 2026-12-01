@@ -520,6 +520,63 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
     }
   }
 
+  // A girder drawn at an angle (a hip girder, its label written along it): the jacks are bars along the axes that end on its
+  // line, and the printed positions are distances along it from one end. The end that puts the bars on the printed
+  // positions is the left one; every position must get a truss for the reading to count.
+  const SNAP_DIAGONAL = 4;
+  for (const [gLabel, expectedAll] of girders) {
+    let bestRead: { list: LayoutConnection[]; hits: number } | null = null;
+    for (const w of labelWords.filter((x) => baseLabel(x.text).toUpperCase() === gLabel && x.angle !== undefined && Math.abs(Math.sin(2 * (x.angle as number))) > 0.1)) {
+      const dir = { x: Math.cos(w.angle as number), y: Math.sin(w.angle as number) };
+      const ends: Array<{ x: number; y: number; t: number }> = [];
+      for (const sg of layout.segments) {
+        const len = segLen(sg);
+        if (len < 20 || Math.abs((sg.x2 - sg.x1) * dir.y - (sg.y2 - sg.y1) * dir.x) / len > 0.05) continue;
+        if (Math.abs((w.x - sg.x1) * ((sg.y2 - sg.y1) / len) - (w.y - sg.y1) * ((sg.x2 - sg.x1) / len)) > reach(8)) continue;
+        for (const e of [{ x: sg.x1, y: sg.y1 }, { x: sg.x2, y: sg.y2 }]) ends.push({ ...e, t: (e.x - w.x) * dir.x + (e.y - w.y) * dir.y });
+      }
+      if (ends.length < 2) continue;
+      const p0 = ends.reduce((a, b) => (b.t < a.t ? b : a));
+      const p1 = ends.reduce((a, b) => (b.t > a.t ? b : a));
+      const lineLen = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+      if (lineLen < 20) continue;
+      // the bars that meet the line, with the label of each
+      const items = new Map<Bar, { label: string; tip: { x: number; y: number } }>();
+      for (const b of bars) {
+        if (b.thick < 0.3) continue;
+        // where the bar meets the line: it ends there or runs on past it
+        const dx = p1.x - p0.x;
+        const dy = p1.y - p0.y;
+        const u = b.axis === 'h' ? (b.c - p0.y) / dy : (b.c - p0.x) / dx;
+        if (!Number.isFinite(u) || u < -0.02 || u > 1.02) continue;
+        const tip = { x: p0.x + u * dx, y: p0.y + u * dy };
+        const hitAt = b.axis === 'h' ? tip.x : tip.y;
+        if (hitAt < b.a0 - 1.5 || hitAt > b.a1 + 1.5) continue;
+        // its label is the nearest one (it may stand at the far end of the bar, written across it)
+        const named = labelled
+          .filter((l) => l.label !== gLabel && canBeCarried(l.label))
+          .map((l) => ({ l, d: distBoxToBar(l.w, b) }))
+          .filter((o) => o.d <= reach(10))
+          .sort((p, q) => p.d - q.d)[0];
+        if (named) items.set(b, { label: named.l.label, tip });
+      }
+      for (const from of [p0, p1]) {
+        const list: LayoutConnection[] = [];
+        for (const { label, tip } of items.values()) {
+          const at = Math.hypot(tip.x - from.x, tip.y - from.y) * scale;
+          const position = expectedAll.find((e) => Math.abs(e - at) <= SNAP_DIAGONAL);
+          if (position !== undefined) list.push({ girder: gLabel, carried: label, position, connector: null });
+        }
+        const covered = expectedAll.filter((e) => list.some((c) => Math.abs(c.position - e) <= 0.5)).length;
+        if (covered === expectedAll.length && (!bestRead || list.length > bestRead.hits)) bestRead = { list, hits: list.length };
+      }
+    }
+    if (bestRead) {
+      for (let i = finalList.length - 1; i >= 0; i--) if (finalList[i].girder === gLabel) finalList.splice(i, 1);
+      finalList.push(...bestRead.list);
+    }
+  }
+
   // A truss drawn at an angle (a hip or a valley truss) is no bar along an axis, and its label is written along it.
   // It lands on the girder bar its line crosses; no spacing can be read from it, so it takes the hanger load of that
   // girder that is still without a truss and that its reaction fits best.
