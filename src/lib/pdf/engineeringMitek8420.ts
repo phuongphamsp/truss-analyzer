@@ -93,10 +93,19 @@ function readChords(lines: string[]): {
   if (rows.length === 0 || loads.length < 2) return { top: [], bottom: [], chordOf: none, specAt: none };
   const near = (v: number, ref: number) => Math.abs(v - ref) <= ref * 0.2;
   const nodes = (ref: number) => new Set(pieces.filter((p) => near(p.load, ref)).flatMap((p) => [p.a, p.b]));
-  const bottomNodes = nodes(loads[0]);
+  // The load of the bottom chord: the plates table types each joint ("G  BMV1+p": B = bottom chord, T = top chord), so the
+  // pieces at a bottom chord joint tell it. Without that, the smallest load (a short top chord tail can be smaller).
+  const plateBottom = new Set<string>();
+  for (const l of lines) {
+    const m = l.match(new RegExp(`^(${J})\\s+B[A-Za-z0-9+\\-]{2,}\\s+[A-Z]{2,4}\\d*\\s+[\\d.]+\\s+[\\d.]+`));
+    if (m) plateBottom.add(m[1]);
+  }
+  const atBottomJoints = pieces.filter((p) => p.load > 0 && (plateBottom.has(p.a) || plateBottom.has(p.b))).map((p) => p.load);
+  const bottomLoad = atBottomJoints.length > 0 ? Math.min(...atBottomJoints) : loads[0];
+  const bottomNodes = nodes(bottomLoad);
   const topNodes = nodes(loads[loads.length - 1]);
   // every piece carrying more than the bottom chord does lies on the top chord (its load changes along the roof)
-  const aboveBottom = new Set(pieces.filter((p) => p.load > loads[0] * 1.2).flatMap((p) => [p.a, p.b]));
+  const aboveBottom = new Set(pieces.filter((p) => p.load > bottomLoad * 1.2).flatMap((p) => [p.a, p.b]));
   const on = (set: Set<string>) => (r: LumberRow) => set.has(r.from) && set.has(r.to);
   // a lumber row names the two ends of a run of chord pieces ("A - C" is A-B and B-C): the joints between lie on the path
   const adjacent = new Map<string, Set<string>>();

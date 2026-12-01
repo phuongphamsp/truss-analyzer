@@ -15,7 +15,7 @@
 
 import { extractSegments } from './pdfVectors';
 import type { PdfPageLike, Segment } from './pdfVectors';
-import { isHungEnd } from './connections';
+import { isHungEnd, isUpliftHungEnd } from './connections';
 import type { PdfJob } from './types';
 
 export interface LayoutWord {
@@ -344,6 +344,11 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       bars.filter((b) => b.thick >= 0.3 && labelled.some((l) => girders.has(l.label) && l.label !== girder && distBoxToBar(l.w, b) <= reach(14)))
     );
 
+  const canBeCarried = (label: string) => {
+    const ts = job.trusses.filter((t) => t.label.toUpperCase() === label);
+    return ts.length === 0 || ts.some((t) => t.supports.some((x) => isHungEnd(x) || isUpliftHungEnd(x)));
+  };
+
   // bars carrying a label
   const labelled = labelWords.map((w) => ({ w, label: baseLabel(w.text).toUpperCase(), bar: barOf(w, plyOf(baseLabel(w.text).toUpperCase())) }));
   const seen = new Set<string>();
@@ -368,6 +373,8 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       let best: { label: string; d: number } | null = null;
       for (const l of labelled) {
         if (l.label === g.label) continue;
+        // a truss with no hung end cannot hang from a girder: its label here belongs to a truss the girder itself rests on
+        if (!canBeCarried(l.label)) continue;
         const owns = l.bar === b && seriesSize(l.w.text) === 1; // the label sits at this very bar (a run label stands among many)
         // a label that belongs to another bar along the girder (the next truss over) does not name a bar across it
         if (!owns && l.bar && l.bar !== gBar && l.bar.axis === gBar.axis) continue;
@@ -592,6 +599,9 @@ function directionHint(job: PdfJob, girder: string, gBar: Bar, supportBars: Bar[
   return leftEnd === 'low' ? 1 : -1;
 }
 
+/** cost of reading a run against the direction the printed reactions (or the supports) give */
+const AGAINST_ENDS = 12;
+
 /** "T-5(4)" → 4, "T-4" → 1 */
 const seriesSize = (text: string) => Number(text.match(/^[^()]*\((\d+)\)/)?.[1] ?? 1);
 
@@ -663,7 +673,10 @@ function linkBySeries(
   for (const sideName of ['before', 'after'] as const) {
     const onSide = attached.filter((b) => (sideName === 'before' ? b.a0 < gBar.c - 3 : b.a1 > gBar.c + 3));
     // the printed reactions, else how the girder is supported, else both directions are tried
-    const directions = haveEnds ? [left! <= right!] : hint !== null ? [hint === 1] : [true, false];
+    // (a direction against the printed reactions must also fit the loads clearly better to win: a girder with the same
+    // spacing all along fits both ways, and then the reactions decide)
+    const preferred = haveEnds ? left! <= right! : hint !== null ? hint === 1 : null;
+    const directions = preferred === null ? [true, false] : [preferred, !preferred];
     // With a uniform spacing every run of that many bars fits the positions: the labels decide which run it is
     let best: { cost: number; ascending: boolean; ordered: Bar[]; chosen: LayoutWord[] } | null = null;
     for (const ascending of directions) {
@@ -710,7 +723,7 @@ function linkBySeries(
             for (const w of ordering) {
               for (let k = 0; k < seriesSize(w.text); k++, at++) loadMismatch += mismatchAt(baseLabel(w.text).toUpperCase(), positions[at]);
             }
-            cost += 25 * loadMismatch;
+            cost += 25 * loadMismatch + (preferred !== null && ascending !== preferred ? AGAINST_ENDS : 0);
             if (!best || cost < best.cost) best = { cost, ascending, ordered, chosen: window };
           }
         }
