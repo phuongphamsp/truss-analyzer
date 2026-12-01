@@ -239,8 +239,8 @@ export function readTrussGeometry(page: DrawingPage, truss: PdfTruss): TrussGeom
   for (const s of truss.supports.filter((x) => isHungEnd(x) && !(hungOnTop && x.chord === 'BC'))) {
     // Verticals starting above the joint number: the longest one within 30 points is the end (a web or a plate
     // edge is shorter). When the number sits further under the foot of the end, the nearest one within 60.
-    const near: Array<{ gap: number; span: number }> = [];
-    const above: Array<{ gap: number; span: number }> = []; // the number sits over the end vertical (beside a stepped chord)
+    const near: Array<{ gap: number; span: number; x: number; lo: number; hi: number }> = [];
+    const above: Array<{ gap: number; span: number; x: number; lo: number; hi: number }> = []; // the number sits over the end vertical (beside a stepped chord)
     for (const w of page.words.filter((x) => !x.rot && x.str === s.joint && x.y > drawingFloor)) {
       const jx = w.x + w.w / 2;
       for (const v of heelLines) {
@@ -249,8 +249,8 @@ export function readTrussGeometry(page: DrawingPage, truss: PdfTruss): TrussGeom
         if (chordForHeel && !chordForHeel.ends.some((e) => Math.abs(v.x - e) <= END_TOLERANCE)) continue;
         for (const [lo, hi] of v.runs) {
           const gap = lo - w.y;
-          if (gap >= 0 && gap <= 60 && (hi - lo) < 400) near.push({ gap, span: (hi - lo) * scale });
-          else if (gap < 0 && w.y - hi <= 30 && (hi - lo) < 400) above.push({ gap: Math.max(0, w.y - hi), span: (hi - lo) * scale });
+          if (gap >= 0 && gap <= 60 && (hi - lo) < 400) near.push({ gap, span: (hi - lo) * scale, x: v.x, lo, hi });
+          else if (gap < 0 && w.y - hi <= 30 && (hi - lo) < 400) above.push({ gap: Math.max(0, w.y - hi), span: (hi - lo) * scale, x: v.x, lo, hi });
         }
       }
     }
@@ -267,7 +267,15 @@ export function readTrussGeometry(page: DrawingPage, truss: PdfTruss): TrussGeom
     const confirmed = close.filter((c) => printedAs(c.span));
     const pool = confirmed.length > 0 && confirmed.length < close.length ? confirmed : close;
     const pick = pool.length > 0 ? pool.reduce((a, c) => (c.span > a.span ? c : a)) : near.sort((p, q) => p.gap - q.gap)[0];
-    if (pick && pick.span > 0) heelByJoint[s.joint] = snapToDimension(page, pick.span);
+    if (pick && pick.span > 0) {
+      // the sheet prints the height of the end beside it ("5-12"): when it is a little off the drawn vertical (a chamfered end) it is the heel
+      const printed = page.words
+        .filter((w) => w.rot && Math.abs(w.x - pick.x) <= 30 && w.y >= pick.lo - 15 && w.y <= pick.hi + 15)
+        .map((w) => { const two = w.str.match(/^(\d+)-(\d+)$/); return two ? Number(two[1]) + Number(two[2]) / 16 : fisToInches(w.str); })
+        .filter((v): v is number => v !== null && Math.abs(v - pick.span) > 0.1 && Math.abs(v - pick.span) <= 0.5)
+        .sort((a, b) => Math.abs(a - pick.span) - Math.abs(b - pick.span))[0];
+      heelByJoint[s.joint] = printed ?? snapToDimension(page, pick.span);
+    }
   }
 
   // --- top chord pitch at a hung joint on the top chord: the nearest "4.00 12" label of the drawing ---

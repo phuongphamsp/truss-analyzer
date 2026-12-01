@@ -657,6 +657,9 @@ function linkBySeries(
   // trusses hang from one side of the girder: the side whose bars and labels both add up to the hanger loads.
   // A line that runs on past the girder (a wall line merged into a bar) counts for both sides.
   const positions = [...expected].sort((a, b) => a - b);
+  // one hanger spacing in points
+  const gaps = positions.slice(1).map((p, i) => p - positions[i]).sort((a, b) => a - b);
+  const pitch = (gaps[Math.floor(gaps.length / 2)] ?? 0) / scale;
   for (const sideName of ['before', 'after'] as const) {
     const onSide = attached.filter((b) => (sideName === 'before' ? b.a0 < gBar.c - 3 : b.a1 > gBar.c + 3));
     // the printed reactions, else how the girder is supported, else both directions are tried
@@ -672,6 +675,19 @@ function linkBySeries(
           // the name of a truss is written along its bar; text across the bars is the name of a truss running the
           // other way, except a run label ("C04(6)") which stands between the bars it counts
           .filter((w) => seriesSize(w.text) > 1 || w.rotated === (gBar.axis === 'h'))
+          // a plain label names the bar it sits at: labels of other trusses of the sheet (far from every hanger bar) are no part of the run
+          .filter((w) => seriesSize(w.text) > 1 || ordered.some((b) => distBoxToBar(w, b) <= 8 * Math.min(1, REFERENCE_SCALE / scale)))
+          // a line runs through several parts of the roof and carries a label in each: the one nearest the girder is its truss
+          .filter((w, _i, all) => {
+            if (seriesSize(w.text) > 1) {
+              // a run label far from the girder, level with a label that stands nearer to it, is the label of a truss elsewhere
+              const mineAcross = Math.abs(acrossOf(w) - gBar.c);
+              return !all.some((o) => o !== w && Math.abs(acrossOf(o) - gBar.c) < mineAcross - 20 && Math.abs(alongOf(o) - alongOf(w)) <= pitch * Math.max(seriesSize(o.text) / 2, 0.7));
+            }
+            const bar = ordered.reduce((a, b) => (distBoxToBar(w, b) < distBoxToBar(w, a) ? b : a));
+            const mine = Math.abs(acrossOf(w) - gBar.c);
+            return !all.some((o) => o !== w && seriesSize(o.text) === 1 && Math.abs(acrossOf(o) - gBar.c) < mine && ordered.reduce((a, b) => (distBoxToBar(o, b) < distBoxToBar(o, a) ? b : a)) === bar && distBoxToBar(o, bar) <= 8 * Math.min(1, REFERENCE_SCALE / scale));
+          })
           .sort((p, q) => alongOf(p) - alongOf(q));
         // Labels of other trusses sit among them: take the stretch of labels whose quantities add up to the bars and
         // whose labels sit best on the bars they stand for (a plain label at its own bar, a run label at the middle
