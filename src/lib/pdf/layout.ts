@@ -375,6 +375,8 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
         if (l.label === g.label) continue;
         // a truss with no hung end cannot hang from a girder: its label here belongs to a truss the girder itself rests on
         if (!canBeCarried(l.label)) continue;
+        // a label written at an angle names a truss drawn along a diagonal, not the bar beside it
+        if (l.w.angle !== undefined && Math.abs(Math.sin(2 * l.w.angle)) > 0.1) continue;
         const owns = l.bar === b && seriesSize(l.w.text) === 1; // the label sits at this very bar (a run label stands among many)
         // a label that belongs to another bar along the girder (the next truss over) does not name a bar across it
         if (!owns && l.bar && l.bar !== gBar && l.bar.axis === gBar.axis) continue;
@@ -396,7 +398,9 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
     // the label of the bar at each coordinate
     const labelAt = new Map<number, string>();
     for (const [label, coords] of byLabel) for (const c of coords) labelAt.set(Math.round(c * 100) / 100, label);
-    let shared: { offset: number; sign: number; hits: number; mismatch: number } | null = null;
+    let shared: { offset: number; sign: number; hits: number; mismatch: number; endErr: number } | null = null;
+    // where the girder's left end must land: the sheet says how far the truss reaches beyond its left bearing
+    const overhang = job.trusses.find((t) => t.label.toUpperCase() === g.label && t.hangerLoads.length > 0)?.leftOverhang;
     for (const sign of [1, -1]) {
       for (const anchor of allAlong) {
         for (const p0 of expected) {
@@ -411,12 +415,15 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
             mismatch += Number.isFinite(fitted) ? fitted : 1;
           }
           // most positions matched wins; then the best fit of the labelled trusses to the loads; then the supports' direction
+          // the position the mapping gives the girder's left end against the printed overhang (a bar's two ends tell the direction)
+          const endErr = overhang === undefined ? 0 : Math.abs(sign * (sign === 1 ? gBar.a0 : gBar.a1) * scale + offset + overhang);
           const better =
             !shared ||
             matched.size > shared.hits ||
-            (matched.size === shared.hits && mismatch < shared.mismatch - 1e-9) ||
-            (matched.size === shared.hits && Math.abs(mismatch - shared.mismatch) <= 1e-9 && sign === hint && shared.sign !== hint);
-          if (better) shared = { offset, sign, hits: matched.size, mismatch };
+            (matched.size === shared.hits && endErr < shared.endErr - END_TIE) ||
+            (matched.size === shared.hits && Math.abs(endErr - shared.endErr) <= END_TIE && mismatch < shared.mismatch - 1e-9) ||
+            (matched.size === shared.hits && Math.abs(endErr - shared.endErr) <= END_TIE && Math.abs(mismatch - shared.mismatch) <= 1e-9 && sign === hint && shared.sign !== hint);
+          if (better) shared = { offset, sign, hits: matched.size, mismatch, endErr };
         }
       }
     }
@@ -619,6 +626,36 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       finalList.push({ girder, carried, position, connector: null });
     }
   }
+  // A truss whose hung-end reaction is exactly a load of the girder, linked only where the loads do not fit it, belongs at
+  // that load (a hip girder hung among a run of jacks is drawn at the end of the run, not at its own hanger).
+  for (const [gLabel, positions] of girders) {
+    for (const label of new Set(finalList.filter((c) => c.girder === gLabel).map((c) => c.carried))) {
+      const mine = finalList.filter((c) => c.girder === gLabel && c.carried === label);
+      if (mine.length > 2) continue;
+      const own = Math.min(...mine.map((c) => fit(label, loadsAt(gLabel, c.position))));
+      if (own <= 0.3) continue;
+      const exact = positions.filter((p) => fit(label, loadsAt(gLabel, p)) <= 0.02);
+      if (exact.length === 0 || mine.some((c) => exact.some((p) => Math.abs(p - c.position) <= 0.5))) continue;
+      for (const c of mine) finalList.splice(finalList.indexOf(c), 1);
+      finalList.push({ girder: gLabel, carried: label, position: exact[0], connector: null });
+    }
+  }
+  // Positions left without a truss between two positions of the same truss are part of that run (a stretch of the girder
+  // where the drawing has no bars to read, covered by a hip girder).
+  for (const [gLabel, positions] of girders) {
+    const sorted = [...positions].sort((a, b) => a - b);
+    const labelsAt = (p: number) => new Set(finalList.filter((c) => c.girder === gLabel && Math.abs(c.position - p) <= 0.5).map((c) => c.carried));
+    for (let i = 0; i < sorted.length; i++) {
+      if (labelsAt(sorted[i]).size > 0) continue;
+      let lo = i - 1;
+      while (lo >= 0 && labelsAt(sorted[lo]).size === 0) lo--;
+      let hi = i + 1;
+      while (hi < sorted.length && labelsAt(sorted[hi]).size === 0) hi++;
+      if (lo < 0 || hi >= sorted.length) continue;
+      const common = [...labelsAt(sorted[lo])].filter((l) => labelsAt(sorted[hi]).has(l));
+      if (common.length === 1) finalList.push({ girder: gLabel, carried: common[0], position: sorted[i], connector: null });
+    }
+  }
   return { scale, connections: finalList, notes };
 }
 
@@ -655,6 +692,9 @@ function directionHint(job: PdfJob, girder: string, gBar: Bar, supportBars: Bar[
   const leftEnd = isHungEnd(left) ? touchingEnd : touchingEnd === 'low' ? 'high' : 'low';
   return leftEnd === 'low' ? 1 : -1;
 }
+
+/** inches: end positions this close count as equally good */
+const END_TIE = 15;
 
 /** cost of reading a run against the direction the printed reactions (or the supports) give */
 const AGAINST_ENDS = 12;

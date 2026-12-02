@@ -148,9 +148,41 @@ export function pdfToGirderGroups(job: PdfJob, links: LayoutLinks): GirderGroup[
     // Two trusses at one position (one each side of the girder) carry one load each: a link serves one load before
     // another load of that position takes the same link again (a truss hung from both chords has a top and a bottom load).
     const taken = new Set<unknown>();
-    const linkFor = (h: { position: number }) => {
+    // Loads within an inch of each other (the top and the bottom chord load of a spot) and as many trusses linked there:
+    // the trusses are handed out so that the reactions fit the loads best overall (a hip girder takes the heavy top chord load).
+    const handedOut = new Map<unknown, (typeof links.connections)[number]>();
+    const costOf = (c: { carried: string }, h: { load: number; chord: 'TC' | 'BC' | null }) => {
+      const ends = (byLabel.get(c.carried)?.supports ?? []).filter((x) => isHungEnd(x) || isUpliftHungEnd(x));
+      const sameChord = h.chord ? ends.filter((x) => x.chord === h.chord) : [];
+      const pool = sameChord.length > 0 ? sameChord : ends;
+      return pool.length === 0 ? 1e6 : Math.min(...pool.map((x) => Math.abs((x.down ?? 0) - h.load) / Math.max(h.load, 1)));
+    };
+    const spots = [...g.hangerLoads].sort((a, b) => a.position - b.position);
+    for (let i = 0; i < spots.length; ) {
+      let j = i + 1;
+      while (j < spots.length && spots[j].position - spots[i].position <= 1) j++;
+      const cluster = spots.slice(i, j);
+      i = j;
+      const linked = links.connections.filter((c) => c.girder === gLabel && cluster.some((h) => Math.abs(c.position - h.position) <= 1));
+      if (cluster.length < 2 || cluster.length > 4 || linked.length !== cluster.length) continue;
+      const orders = (items: typeof linked): Array<typeof linked> => (items.length <= 1 ? [items] : items.flatMap((x, k) => orders([...items.slice(0, k), ...items.slice(k + 1)]).map((rest) => [x, ...rest])));
+      let best: { cost: number; order: typeof linked } | null = null;
+      for (const order of orders(linked)) {
+        const cost = cluster.reduce((sum, h, k) => sum + costOf(order[k], h), 0);
+        if (!best || cost < best.cost - 1e-9) best = { cost, order };
+      }
+      if (best) cluster.forEach((h, k) => handedOut.set(h, best!.order[k]));
+    }
+    const linkFor = (h: { position: number; load: number }) => {
+      const given = handedOut.get(h);
+      if (given) { taken.add(given); return given; }
       const near = links.connections.filter((c) => c.girder === gLabel && Math.abs(c.position - h.position) <= 0.5);
-      const link = near.find((c) => !taken.has(c)) ?? near[0] ?? links.connections.find((c) => c.girder === gLabel && Math.abs(c.position - h.position) <= 1);
+      // of several trusses at one position the one whose reaction fits the load takes it
+      const fitting = (c: { carried: string }) => {
+        const ends = byLabel.get(c.carried)?.supports.filter((x) => isHungEnd(x) || isUpliftHungEnd(x)) ?? [];
+        return ends.length === 0 ? Infinity : Math.min(...ends.map((x) => Math.abs((x.down ?? 0) - h.load)));
+      };
+      const link = [...near].filter((c) => !taken.has(c)).sort((a, b) => fitting(a) - fitting(b))[0] ?? near[0] ?? links.connections.find((c) => c.girder === gLabel && Math.abs(c.position - h.position) <= 1);
       if (link) taken.add(link);
       return link;
     };

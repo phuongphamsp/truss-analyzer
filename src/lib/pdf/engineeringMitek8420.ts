@@ -91,7 +91,8 @@ function readChords(lines: string[]): {
   const loads = [...new Set(pieces.map((p) => p.load).filter((v) => v > 0))].sort((x, y) => x - y);
   const none = () => null;
   // no chord forces to tell the chords apart: the lumber rows are all there is (the deepest stands for the chord)
-  if (rows.length > 0 && loads.length < 2) return { top: rows, bottom: rows, chordOf: none, specAt: none };
+  // (a sheet with one chord row only, a hip girder, has just its top chord: every joint is on it)
+  if (rows.length > 0 && loads.length < 2) return { top: rows, bottom: rows, chordOf: rows.length === 1 ? () => 'TC' : none, specAt: rows.length === 1 ? () => rows[0].spec : none };
   if (rows.length === 0) return { top: [], bottom: [], chordOf: none, specAt: none };
   const near = (v: number, ref: number) => Math.abs(v - ref) <= ref * 0.2;
   const nodes = (ref: number) => new Set(pieces.filter((p) => near(p.load, ref)).flatMap((p) => [p.a, p.b]));
@@ -193,6 +194,10 @@ function parsePage(lines: string[], pageNumber: number): PdfTruss | null {
   t.topChord = chordSpec(chords.top);
   t.botChord = chordSpec(chords.bottom);
   // the left bearing is where the bottom chord starts: a joint that no bottom row ends on
+  // the row of joint positions under the title: a negative first value is the overhang beyond the left bearing
+  const ruler = lines.find((l) => /^-?\d+-\d+-\d+\s+0-0(\s|$)/.test(l));
+  const first = ruler?.match(/^(-?)(\d+-\d+-\d+)/);
+  if (first) t.leftOverhang = first[1] ? (fisToInches(first[2]) ?? 0) : 0;
   t.leftJoint = chords.bottom.find((r) => !chords.bottom.some((o) => o !== r && o.to === r.from))?.from ?? null;
 
   // --- factored concentrated loads (girder) ---

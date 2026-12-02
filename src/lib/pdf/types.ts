@@ -88,6 +88,8 @@ export interface PdfTruss {
   page: number | null;
   /** joint of the left bearing (first joint of the bottom chord), when the sheet names chords by joints */
   leftJoint?: string | null;
+  /** inches the truss reaches beyond its left bearing (the sheet prints "-2-4-0" at the left end; 0 when there is none) */
+  leftOverhang?: number;
   /** read from the drawing page, when it has been (attachGeometry) */
   geometry?: TrussGeometry;
   type: string;
