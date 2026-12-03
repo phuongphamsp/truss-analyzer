@@ -302,7 +302,7 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
     const want = (ply * 1.5) / scale;
     const found: Array<{ bar: Bar; score: number }> = [];
     for (const b of bars) {
-      if (b.thick < 0.3) continue; // dimension lines and brackets are single lines
+      if (b.thick < MIN_THICK) continue; // dimension lines and brackets are single lines
       const d = distBoxToBar(w, b);
       if (d > reach(8)) continue;
       // text runs along the bar it names: rotated text names a vertical bar
@@ -341,7 +341,7 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       job,
       girder,
       gBar,
-      bars.filter((b) => b.thick >= 0.3 && labelled.some((l) => girders.has(l.label) && l.label !== girder && distBoxToBar(l.w, b) <= reach(14)))
+      bars.filter((b) => b.thick >= MIN_THICK && labelled.some((l) => girders.has(l.label) && l.label !== girder && distBoxToBar(l.w, b) <= reach(14)))
     );
 
   const canBeCarried = (label: string) => {
@@ -359,7 +359,7 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
     const expected = girders.get(g.label)!;
     // bars at right angles that cross or end on this girder bar
     const attached = bars.filter((b) => {
-      if (b.axis === gBar.axis || b.thick < 0.3) return false;
+      if (b.axis === gBar.axis || b.thick < MIN_THICK) return false;
       const onGirder = b.c >= gBar.a0 - 0.3 && b.c <= gBar.a1 + 0.3; // its centre line lies along the girder (a bar past the end is what the girder rests on)
       const reach = 1.5 + gBar.thick / 2; // a bar ends on the face of the girder, not on its centre line
       const reaches = b.a0 - reach <= gBar.c && b.a1 + reach >= gBar.c; // it crosses or ends on the girder
@@ -550,7 +550,7 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       // the bars that meet the line, with the label of each
       const items = new Map<Bar, { label: string; tip: { x: number; y: number } }>();
       for (const b of bars) {
-        if (b.thick < 0.3) continue;
+        if (b.thick < MIN_THICK) continue;
         // where the bar meets the line: it ends there or runs on past it
         const dx = p1.x - p0.x;
         const dy = p1.y - p0.y;
@@ -692,6 +692,9 @@ function directionHint(job: PdfJob, girder: string, gBar: Bar, supportBars: Bar[
   const leftEnd = isHungEnd(left) ? touchingEnd : touchingEnd === 'low' ? 'high' : 'low';
   return leftEnd === 'low' ? 1 : -1;
 }
+
+/** points: a bar is drawn as two lines about a truss thickness apart; one line alone is a dimension line or a bracket (a truss on a plan can be drawn a little thinner) */
+const MIN_THICK = 0.2;
 
 /** inches: end positions this close count as equally good */
 const END_TIE = 15;
