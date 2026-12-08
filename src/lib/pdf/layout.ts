@@ -116,6 +116,18 @@ function dimInches(text: string): number | null {
   return Number(m[1]) * 12 + Number(m[2]) + Number(m[3]) / 16;
 }
 
+/** Other ways a dimension is written: 28'4", 40' (feet and inches), 7400 (millimetres, on drawings that use them). */
+const DIM_FEET = /^(\d+)'\s*(?:(\d+)(?:(?:-|\s+)(\d+)\/(\d+))?\s*")?$/;
+const DIM_MM = /^\d{3,5}$/;
+function dimInchesExtended(text: string, mm: boolean): number | null {
+  const strict = dimInches(text);
+  if (strict !== null) return strict;
+  const m = text.match(DIM_FEET);
+  if (m) return Number(m[1]) * 12 + Number(m[2] ?? 0) + (m[3] ? Number(m[3]) / Number(m[4]) : 0);
+  if (mm && DIM_MM.test(text) && Number(text) >= 300) return Number(text) / 25.4;
+  return null;
+}
+
 const isH = (s: Segment) => Math.abs(s.y1 - s.y2) < 0.05;
 const isV = (s: Segment) => Math.abs(s.x1 - s.x2) < 0.05;
 const segLen = (s: Segment) => Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
@@ -147,9 +159,14 @@ function spacingMatches(bars: Bar[], scale: number): number {
  * spacing apart.
  */
 export function inferScale(layout: LayoutPage): number | null {
+  // the usual 9-07-00 dimensions first; feet-and-inches and then millimetres only where those give no scale
+  return inferScaleWith(layout, 'strict') ?? inferScaleWith(layout, 'feet') ?? inferScaleWith(layout, 'mm');
+}
+
+function inferScaleWith(layout: LayoutPage, mode: 'strict' | 'feet' | 'mm'): number | null {
   const votes = new Map<number, number>();
   for (const w of layout.words) {
-    const inches = dimInches(w.text);
+    const inches = mode === 'strict' ? dimInches(w.text) : dimInchesExtended(w.text, mode === 'mm');
     if (inches === null || inches < 24) continue;
     const along = w.rotated ? w.y + w.w / 2 : w.x + w.w / 2;
     let best: { off: number; len: number } | null = null;
@@ -252,6 +269,12 @@ export interface LayoutConnection {
   position: number;
   /** connector printed next to the junction (e.g. "JUS210-2"), when found */
   connector: string | null;
+  /** the truss hangs askew: degrees from square (positive to the right, negative to the left), as a callout ("SK 75°") says */
+  skew?: number;
+  /** read from the bars at a position along an angled girder: the loads do not move it */
+  byBar?: boolean;
+  /** the layout marks the end of the truss that hangs here as its left end (true) or the other end as the left one (false) */
+  leftEnd?: boolean;
 }
 
 export interface LayoutLinks {
@@ -283,6 +306,16 @@ const CONNECTOR = /^[A-Z]{2,4}\d+[A-Z0-9-]*$/;
 const SPACING_TOLERANCE = 2.5; // inches: a bar may be this far from where the printed hanger spacing puts it
 const REFERENCE_SCALE = 1.86; // inches per point of the layout the label distances were tuned on
 const SNAP = 1.5; // inches: a layout position this close to a printed hanger position is that hanger
+const WIDE_SNAP = 3;
+/** points of distance one tenth of a fit is worth when a truss drawn at an angle chooses its girder */
+const FIT_WEIGHT = 300; // inches: the same for a girder whose bars are drawn a little off the printed spacing
+
+/** The printed position nearest to an estimate, when within SNAP (two positions less than 2 SNAPs apart: the nearer one). */
+function nearestWithin(positions: number[], est: number, tolerance = SNAP): number | undefined {
+  let best: number | undefined;
+  for (const e of positions) if (Math.abs(e - est) <= tolerance && (best === undefined || Math.abs(e - est) < Math.abs(best - est))) best = e;
+  return best;
+}
 
 export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
   const notes: string[] = [];
@@ -298,7 +331,7 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
   const connectors = layout.words.filter((w) => CONNECTOR.test(w.text) && !labels.has(w.text.toUpperCase()));
 
   /** the bars a truss label may annotate, best first: near the label, thickness close to the truss's plies */
-  const barsOf = (w: LayoutWord, ply: number): Bar[] => {
+  const barsOf = (w: LayoutWord, ply: number, minLength = 0): Bar[] => {
     const want = (ply * 1.5) / scale;
     const found: Array<{ bar: Bar; score: number }> = [];
     for (const b of bars) {
@@ -307,7 +340,9 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       if (d > reach(8)) continue;
       // text runs along the bar it names: rotated text names a vertical bar
       const alongText = b.axis === (w.rotated ? 'v' : 'h') ? 0 : 4;
-      found.push({ bar: b, score: d + Math.abs(b.thick - want) * 2 + alongText });
+      // a girder bar is at least as long as its printed hanger positions are wide: a stub (an arrow head, a tick) is not it
+      const stub = b.a1 - b.a0 < minLength ? 6 : 0;
+      found.push({ bar: b, score: d + Math.abs(b.thick - want) * 2 + alongText + stub });
     }
     return found.sort((p, q) => p.score - q.score).map((x) => x.bar);
   };
@@ -333,16 +368,50 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
     }
     return best;
   };
+  /** (hung-end reaction - load) / load for the end that is nearest the load, or null when the truss has no hung end */
+  const signedGap = (carried: string, loads: number[]): number | null => {
+    const ends = job.trusses.filter((t) => t.label.toUpperCase() === carried).flatMap((t) => t.supports.filter(isHungEnd));
+    let best: number | null = null;
+    for (const e of ends) for (const l of loads) {
+      const gap = ((e.down as number) - l) / Math.max(l, 1);
+      if (best === null || Math.abs(gap) < Math.abs(best)) best = gap;
+    }
+    return best;
+  };
 
   // Direction of the printed positions along a girder bar from how the girder is supported (see directionHint):
   // the bars the girder could rest on are the bars next to the label of another girder.
+  const endTriangles = endMarkers(layout.segments);
+  // When the supports do not say, the small triangle the sheet draws on the axis of the girder marks its left end: the trusses
+  // it carries lie to one side of that triangle, and the positions grow away from it.
+  const markerHint = (girder: string, gBar: Bar): 1 | -1 | null => {
+    const lengthPts = Math.max(0, ...(girders.get(girder) ?? [0])) / scale + 3;
+    const alongOf = (m: { x: number; y: number }) => (gBar.axis === 'h' ? m.x : m.y);
+    const across = (m: { x: number; y: number }) => (gBar.axis === 'h' ? m.y : m.x);
+    const on = endTriangles.filter((m) => m.small && Math.abs(across(m) - gBar.c) <= 1.5 + gBar.thick / 2 && alongOf(m) >= gBar.a0 - 2 && alongOf(m) <= gBar.a1 + 2);
+    // (the one beside the label of the girder: further along its bar lie the ends of other trusses)
+    const own = labelWords.filter((w) => baseLabel(w.text).toUpperCase() === girder);
+    const beside = on.filter((m) => own.some((w) => Math.hypot(w.x - m.x, w.y - m.y) <= reach(8)));
+    if (beside.length !== 1) return null;
+    const t = alongOf(beside[0]);
+    // the trusses hang on one side of the girder: the bars that start at its line and run to that side, each side judged alone
+    const verdicts = [0, 1].map((side) => {
+      const mine = bars.filter(
+        (b) => b.thick >= MIN_THICK && b.axis !== gBar.axis && (side === 0 ? b.a0 - gBar.c : gBar.c - b.a1) >= -1.2 && (side === 0 ? b.a0 - gBar.c : gBar.c - b.a1) <= 3 && Math.abs(b.c - t) <= lengthPts && Math.abs(b.c - t) > 0.5
+      );
+      const below = mine.filter((b) => b.c < t).length;
+      return mine.length >= 2 && (below === 0 || below === mine.length) ? (below > 0 ? -1 : 1) : 0;
+    });
+    const found = verdicts.filter((v) => v !== 0);
+    return found.length === 1 ? (found[0] as 1 | -1) : null;
+  };
   const hintFor = (girder: string, gBar: Bar) =>
     directionHint(
       job,
       girder,
       gBar,
       bars.filter((b) => b.thick >= MIN_THICK && labelled.some((l) => girders.has(l.label) && l.label !== girder && distBoxToBar(l.w, b) <= reach(14)))
-    );
+    ) ?? markerHint(girder, gBar);
 
   const canBeCarried = (label: string) => {
     const ts = job.trusses.filter((t) => t.label.toUpperCase() === label);
@@ -350,7 +419,14 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
   };
 
   // bars carrying a label
-  const labelled = labelWords.map((w) => ({ w, label: baseLabel(w.text).toUpperCase(), bar: barOf(w, plyOf(baseLabel(w.text).toUpperCase())) }));
+  const spanOf = (label: string) => {
+    const p = girders.get(label);
+    return p && p.length > 1 ? ((p[p.length - 1] - p[0]) / scale) * 0.9 : 0;
+  };
+  const labelled = labelWords.map((w) => {
+    const label = baseLabel(w.text).toUpperCase();
+    return { w, label, bar: barsOf(w, plyOf(label), spanOf(label))[0] ?? null };
+  });
   const seen = new Set<string>();
   const connections: LayoutConnection[] = [];
 
@@ -366,10 +442,15 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       return onGirder && reaches;
     });
 
+    // a label stands at its bar or at the far end of it: never further from the girder than the hanger bars are long
+    const lengths = attached.map((b) => b.a1 - b.a0).sort((p, q) => p - q);
+    const typical = lengths.length > 0 ? lengths[Math.floor(lengths.length / 2)] : 0;
     // label of each attached bar. A bar that ends on the girder is labelled anywhere along it (the label
     // often sits at the far end); a bar that runs on past the girder is labelled only next to the girder.
     const sides = attached.map((b) => {
       const crosses = b.a0 < gBar.c - 3 && b.a1 > gBar.c + 3;
+      // a line running far beyond the length of the hanger bars (a wall) takes only a label that stands near the girder
+      const long = !crosses && typical > 0 && b.a1 - b.a0 > typical * 4;
       let best: { label: string; d: number } | null = null;
       for (const l of labelled) {
         if (l.label === g.label) continue;
@@ -378,10 +459,19 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
         // a label written at an angle names a truss drawn along a diagonal, not the bar beside it
         if (l.w.angle !== undefined && Math.abs(Math.sin(2 * l.w.angle)) > 0.1) continue;
         const owns = l.bar === b && seriesSize(l.w.text) === 1; // the label sits at this very bar (a run label stands among many)
+        // a plain label written right on another bar of the girder (more than a point nearer) is that bar's name, even where its own bar is another
+        if (owns && attached.some((o) => o !== b && distBoxToBar(l.w, o) + 1 < distBoxToBar(l.w, b))) continue;
         // a label that belongs to another bar along the girder (the next truss over) does not name a bar across it
         if (!owns && l.bar && l.bar !== gBar && l.bar.axis === gBar.axis) continue;
-        if (crosses && !owns && distBoxToBar(l.w, gBar) > reach(14)) continue;
-        const d = owns ? 0 : distBoxToBar(l.w, b);
+        // a bar that runs on past the girder has its name written in line with it, just past either end
+        const across = b.axis === 'h' ? l.w.y : l.w.x;
+        const along = b.axis === 'h' ? l.w.x : l.w.y;
+        const inLine = crosses && Math.abs(across - b.c) <= reach(5) && (along > b.a1 ? along - b.a1 : b.a0 - along) <= reach(14) && (along > b.a1 || along < b.a0);
+        if (crosses && !owns && !inLine && distBoxToBar(l.w, gBar) > reach(14)) continue;
+        if (long && distBoxToBar(l.w, gBar) > typical + reach(14)) continue;
+        const d = owns ? distBoxToBar(l.w, b) * 0.001 : distBoxToBar(l.w, b);
+        // a plain label standing at another bar of this girder names that bar, not the next one over
+        if (!owns && seriesSize(l.w.text) === 1 && l.bar && l.bar !== b && attached.includes(l.bar) && distBoxToBar(l.w, l.bar) <= distBoxToBar(l.w, b)) continue;
         if ((owns || d <= reach(crosses ? 8 : 12)) && (!best || d < best.d)) best = { label: l.label, d };
       }
       return { b, label: best?.label ?? null };
@@ -401,30 +491,44 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
     let shared: { offset: number; sign: number; hits: number; mismatch: number; endErr: number } | null = null;
     // where the girder's left end must land: the sheet says how far the truss reaches beyond its left bearing
     const overhang = job.trusses.find((t) => t.label.toUpperCase() === g.label && t.hangerLoads.length > 0)?.leftOverhang;
-    for (const sign of [1, -1]) {
-      for (const anchor of allAlong) {
-        for (const p0 of expected) {
-          const offset = p0 - sign * anchor * scale;
-          const matched = new Set<number>();
-          let mismatch = 0; // how badly the trusses labelled at those bars fit the loads at the positions they land on
-          for (const a of allAlong) {
-            const p = expected.find((e) => Math.abs(e - (sign * a * scale + offset)) <= SNAP);
-            if (p === undefined) continue;
-            matched.add(p);
-            const fitted = fit(labelAt.get(a) ?? '', loadsAt(g.label, p));
-            mismatch += Number.isFinite(fitted) ? fitted : 1;
+    // Bars drawn a little off the printed spacing (centres of merged lines): when the printed positions are not all found
+    // within the usual tolerance, the mapping is searched again with a wider one.
+    let tol = SNAP;
+    for (const pass of [SNAP, WIDE_SNAP]) {
+      if (pass !== SNAP && (!shared || (shared as { hits: number }).hits >= expected.length * 0.95)) break;
+      const strict = shared;
+      shared = null;
+      tol = pass;
+      for (const sign of [1, -1]) {
+        for (const anchor of allAlong) {
+          for (const p0 of expected) {
+            const offset = p0 - sign * anchor * scale;
+            const matched = new Set<number>();
+            let mismatch = 0; // how badly the trusses labelled at those bars fit the loads at the positions they land on
+            for (const a of allAlong) {
+              const p = nearestWithin(expected, sign * a * scale + offset, tol);
+              if (p === undefined) continue;
+              matched.add(p);
+              const fitted = fit(labelAt.get(a) ?? '', loadsAt(g.label, p));
+              mismatch += Number.isFinite(fitted) ? fitted : 1;
+            }
+            // most positions matched wins; then the best fit of the labelled trusses to the loads; then the supports' direction
+            // the position the mapping gives the girder's left end against the printed overhang (a bar's two ends tell the direction)
+            const endErr = overhang === undefined ? 0 : Math.abs(sign * (sign === 1 ? gBar.a0 : gBar.a1) * scale + offset + overhang);
+            const better =
+              !shared ||
+              matched.size > shared.hits ||
+              (matched.size === shared.hits && endErr < shared.endErr - END_TIE) ||
+              (matched.size === shared.hits && Math.abs(endErr - shared.endErr) <= END_TIE && mismatch < shared.mismatch - 1e-9) ||
+              (matched.size === shared.hits && Math.abs(endErr - shared.endErr) <= END_TIE && Math.abs(mismatch - shared.mismatch) <= 1e-9 && sign === hint && shared.sign !== hint);
+            if (better) shared = { offset, sign, hits: matched.size, mismatch, endErr };
           }
-          // most positions matched wins; then the best fit of the labelled trusses to the loads; then the supports' direction
-          // the position the mapping gives the girder's left end against the printed overhang (a bar's two ends tell the direction)
-          const endErr = overhang === undefined ? 0 : Math.abs(sign * (sign === 1 ? gBar.a0 : gBar.a1) * scale + offset + overhang);
-          const better =
-            !shared ||
-            matched.size > shared.hits ||
-            (matched.size === shared.hits && endErr < shared.endErr - END_TIE) ||
-            (matched.size === shared.hits && Math.abs(endErr - shared.endErr) <= END_TIE && mismatch < shared.mismatch - 1e-9) ||
-            (matched.size === shared.hits && Math.abs(endErr - shared.endErr) <= END_TIE && Math.abs(mismatch - shared.mismatch) <= 1e-9 && sign === hint && shared.sign !== hint);
-          if (better) shared = { offset, sign, hits: matched.size, mismatch, endErr };
         }
+      }
+  
+      if (pass !== SNAP && strict && shared && (shared as { hits: number }).hits <= (strict as { hits: number }).hits) {
+        shared = strict;
+        tol = SNAP;
       }
     }
 
@@ -434,7 +538,7 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       if (shared) {
         const hits: Array<[number, number]> = [];
         for (const a of along) {
-          const p = expected.find((e) => Math.abs(e - (shared!.sign * a * scale + shared!.offset)) <= SNAP);
+          const p = nearestWithin(expected, shared!.sign * a * scale + shared!.offset, tol);
           if (p !== undefined) hits.push([a, p]);
         }
         if (hits.length > 0) best = { hits, offset: shared.offset, sign: shared.sign };
@@ -447,9 +551,11 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
           const hits: Array<[number, number]> = [];
           for (const a of along) {
             const est = sign * a * scale + offset;
-            const p = expected.find((e) => Math.abs(e - est) <= SNAP);
+            const p = nearestWithin(expected, est);
             if (p !== undefined) hits.push([a, p]);
           }
+          // next to a mapping fixed by other labels, a label's own reading must place every one of its bars
+          if (shared && hits.length < along.length) continue;
           if (!best || hits.length > best.hits.length) best = { hits, offset, sign };
         }
       }
@@ -481,7 +587,7 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
     const mine = connections.filter((c) => c.girder === g.label);
     if (girders.get(g.label)!.every((p) => mine.some((c) => Math.abs(c.position - p) <= 0.5))) continue;
     for (const bar of barsOf(g.w, plyOf(g.label))) {
-      const found = linkBySeries(layout, job, g.label, bar, bars, labelWords, girders.get(g.label)!, scale, (c, p) => Math.min(1, fit(c, loadsAt(g.label, p), true)), hintFor(g.label, bar));
+      const found = linkBySeries(layout, job, g.label, bar, bars, labelWords, girders.get(g.label)!, scale, (c, p) => Math.min(1, fit(c, loadsAt(g.label, p), true)), (c, p) => signedGap(c, loadsAt(g.label, p)), hintFor(g.label, bar));
       if (found.length === 0) continue;
       tried.add(g.label);
       for (let i = connections.length - 1; i >= 0; i--) if (connections[i].girder === g.label) connections.splice(i, 1);
@@ -517,7 +623,7 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
     considered.add(g.label);
     const expected = girders.get(g.label)!;
     for (const bar of barsOf(g.w, plyOf(g.label))) {
-      const alt = linkBySeries(layout, job, g.label, bar, bars, labelWords, expected, scale, (c, p) => Math.min(1, fit(c, loadsAt(g.label, p), true)), hintFor(g.label, bar));
+      const alt = linkBySeries(layout, job, g.label, bar, bars, labelWords, expected, scale, (c, p) => Math.min(1, fit(c, loadsAt(g.label, p), true)), (c, p) => signedGap(c, loadsAt(g.label, p)), hintFor(g.label, bar));
       if (alt.length === 0) continue;
       if (mismatchOf(alt, g.label) + 0.05 < mismatchOf(finalList, g.label)) {
         for (let i = finalList.length - 1; i >= 0; i--) if (finalList[i].girder === g.label) finalList.splice(i, 1);
@@ -531,6 +637,7 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
   // line, and the printed positions are distances along it from one end. The end that puts the bars on the printed
   // positions is the left one; every position must get a truss for the reading to count.
   const SNAP_DIAGONAL = 4;
+  const DIAG_SLACK = 5; // a bar ends at the edge of the girder, the line is its axis
   for (const [gLabel, expectedAll] of girders) {
     let bestRead: { list: LayoutConnection[]; hits: number } | null = null;
     for (const w of labelWords.filter((x) => baseLabel(x.text).toUpperCase() === gLabel && x.angle !== undefined && Math.abs(Math.sin(2 * (x.angle as number))) > 0.1)) {
@@ -548,7 +655,7 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       const lineLen = Math.hypot(p1.x - p0.x, p1.y - p0.y);
       if (lineLen < 20) continue;
       // the bars that meet the line, with the label of each
-      const items = new Map<Bar, { label: string; tip: { x: number; y: number } }>();
+      const items = new Map<Bar, { label: string; tip: { x: number; y: number }; skew: number }>();
       for (const b of bars) {
         if (b.thick < MIN_THICK) continue;
         // where the bar meets the line: it ends there or runs on past it
@@ -558,24 +665,58 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
         if (!Number.isFinite(u) || u < -0.02 || u > 1.02) continue;
         const tip = { x: p0.x + u * dx, y: p0.y + u * dy };
         const hitAt = b.axis === 'h' ? tip.x : tip.y;
-        if (hitAt < b.a0 - 1.5 || hitAt > b.a1 + 1.5) continue;
+        if (hitAt < b.a0 - DIAG_SLACK || hitAt > b.a1 + DIAG_SLACK) continue;
         // its label is the nearest one (it may stand at the far end of the bar, written across it)
         const named = labelled
           .filter((l) => l.label !== gLabel && canBeCarried(l.label))
           .map((l) => ({ l, d: distBoxToBar(l.w, b) }))
           .filter((o) => o.d <= reach(10))
           .sort((p, q) => p.d - q.d)[0];
-        if (named) items.set(b, { label: named.l.label, tip });
+        if (named) {
+          // a bar square to an axis meets the line at the angle the line makes with that axis; the skew is its distance from square
+          const drawn = (Math.atan(Math.abs(dy) / Math.abs(dx)) * 180) / Math.PI;
+          // (only a girder whose angle the drawing prints beside it, "53.37": other hips are read as square; the printed value is exact)
+          let acute = drawn;
+          let printed = false;
+          for (const o of layout.words) {
+            if (!/^\d+\.\d+$/.test(o.text) || Math.hypot(o.x - (p0.x + p1.x) / 2, o.y - (p0.y + p1.y) / 2) > lineLen / 2 + reach(60)) continue;
+            const v = Number(o.text);
+            const exact = [v, 90 - v].find((a) => Math.abs(a - drawn) <= 0.7);
+            if (exact !== undefined) { acute = exact; printed = true; }
+          }
+          const mag = Math.round((b.axis === 'h' ? 90 - acute : acute) * 100) / 100;
+          const centre = (b.a0 + b.a1) / 2;
+          const mid = b.axis === 'h' ? { x: centre, y: b.c } : { x: b.c, y: centre };
+          const side = dx * (mid.y - tip.y) - dy * (mid.x - tip.x);
+          items.set(b, { label: named.l.label, tip, skew: printed && mag > 0.5 ? (side >= 0 ? 1 : -1) * mag : 0 });
+        }
       }
       for (const from of [p0, p1]) {
         const list: LayoutConnection[] = [];
-        for (const { label, tip } of items.values()) {
+        for (const { label, tip, skew } of items.values()) {
           const at = Math.hypot(tip.x - from.x, tip.y - from.y) * scale;
-          const position = expectedAll.find((e) => Math.abs(e - at) <= SNAP_DIAGONAL);
-          if (position !== undefined) list.push({ girder: gLabel, carried: label, position, connector: null });
+          // (positions an inch or two apart, the top and the bottom chord load of a hanger: the one the reaction fits)
+          const nearest = Math.min(...expectedAll.map((e) => Math.abs(e - at)));
+          const position = nearest > SNAP_DIAGONAL ? undefined : expectedAll.filter((e) => Math.abs(e - at) <= nearest + 1.5).sort((p, q) => fit(label, loadsAt(gLabel, p), true) - fit(label, loadsAt(gLabel, q), true) || Math.abs(p - at) - Math.abs(q - at))[0];
+          if (position !== undefined) list.push({ girder: gLabel, carried: label, position, connector: null, byBar: true, ...(skew !== 0 ? { skew } : {}) });
         }
-        const covered = expectedAll.filter((e) => list.some((c) => Math.abs(c.position - e) <= 0.5)).length;
-        if (covered === expectedAll.length && (!bestRead || list.length > bestRead.hits)) bestRead = { list, hits: list.length };
+        // two trusses of one position, one each side of the girder, are read at two loads an inch or two apart: where both landed on
+        // one of them and the other lies free, the one the free load fits better takes it
+        for (const c of list) {
+          const twin = list.find((o) => o !== c && o.position === c.position && o.carried !== c.carried);
+          if (!twin) continue;
+          const free = expectedAll.filter((e) => e !== c.position && Math.abs(e - c.position) <= 1.5 && !list.some((o) => o.position === e));
+          if (free.length === 0) continue;
+          const e = free[0];
+          const keep = fit(c.carried, loadsAt(gLabel, c.position), true) + fit(twin.carried, loadsAt(gLabel, e), true);
+          const swap = fit(c.carried, loadsAt(gLabel, e), true) + fit(twin.carried, loadsAt(gLabel, c.position), true);
+          if (swap < keep) c.position = e; else twin.position = e;
+        }
+        // (a position next to a read one is its pair: a top and a bottom chord load; a position a bar cannot reach, the far end where
+        // other girders hang, keeps the link the bars gave)
+        const kept = finalList.filter((c) => c.girder === gLabel && !list.some((q) => Math.abs(q.position - c.position) <= 2.5));
+        const covered = expectedAll.filter((e) => list.some((c) => Math.abs(c.position - e) <= 2.5) || kept.some((c) => Math.abs(c.position - e) <= 0.5)).length;
+        if (covered === expectedAll.length && (!bestRead || list.length > bestRead.hits)) bestRead = { list: [...list, ...kept.filter(() => list.length >= 3)], hits: list.length };
       }
     }
     if (bestRead) {
@@ -591,10 +732,11 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
   const angledWords = labelWords.filter((w) => w.angle !== undefined && Math.abs(Math.sin(2 * w.angle)) > 0.1);
   const free = (girder: string) => girders.get(girder)!.filter((p) => !finalList.some((c) => c.girder === girder && Math.abs(c.position - p) <= 0.5));
   const landings = new Map<string, LayoutWord[]>();
+  const wordCandidates = new Map<LayoutWord, Map<string, number>>();
   for (const w of angledWords) {
     const carried = baseLabel(w.text).toUpperCase();
     const dir = { x: Math.cos(w.angle as number), y: Math.sin(w.angle as number) };
-    let best: { girder: string; d: number } | null = null;
+    const candidates = new Map<string, number>();
     for (const s of layout.segments) {
       if (segLen(s) < BAR_MIN_LENGTH) continue;
       const sx = (s.x2 - s.x1) / segLen(s);
@@ -611,11 +753,26 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
         const py = s.y1 + t * (s.y2 - s.y1);
         const along = gb.axis === 'h' ? px : py;
         if (along < gb.a0 - 1 || along > gb.a1 + 1) continue;
-        const d = Math.hypot(px - w.x, py - w.y);
-        if (d <= reach(120) && (!best || d < best.d)) best = { girder: g.label, d };
+        // a girder with a free hanger load that the truss's reaction fits is the one it hangs from, whatever lies nearer
+        const closest = Math.min(...free(g.label).map((p) => fit(carried, loadsAt(g.label, p), true)));
+        const fits = closest <= 0.3 ? closest * FIT_WEIGHT : 1000;
+        const d = Math.hypot(px - w.x, py - w.y) + fits;
+        if (d <= reach(120) + fits && d < (candidates.get(g.label) ?? Infinity)) candidates.set(g.label, d);
       }
     }
-    if (best) landings.set(best.girder, [...(landings.get(best.girder) ?? []), w]);
+    if (candidates.size > 0) wordCandidates.set(w, candidates);
+  }
+  // A girder can take no more of these trusses than it has free loads they fit (two hips of the same size lie at opposite
+  // ends of a roof, and the nearer girder may already have its own): words with the fewest girders to choose from go first.
+  const landed = new Map<string, number>();
+  const byChoice = [...wordCandidates].sort((p, q) => p[1].size - q[1].size || Math.min(...p[1].values()) - Math.min(...q[1].values()));
+  for (const [w, candidates] of byChoice) {
+    const carried = baseLabel(w.text).toUpperCase();
+    const room = (g: string) => free(g).filter((p) => fit(carried, loadsAt(g, p), true) <= 0.3).length - (landed.get(g) ?? 0);
+    const sorted = [...candidates].sort((p, q) => p[1] - q[1]);
+    const pick = sorted.find(([g, d]) => d < 1000 && room(g) > 0) ?? [...sorted].filter(([, d]) => d < 1000).sort((p, q) => room(q[0]) - room(p[0]) || p[1] - q[1])[0] ?? sorted[0];
+    landed.set(pick[0], (landed.get(pick[0]) ?? 0) + 1);
+    landings.set(pick[0], [...(landings.get(pick[0]) ?? []), w]);
   }
   for (const [girder, words] of landings) {
     for (const w of words) {
@@ -631,13 +788,30 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
   for (const [gLabel, positions] of girders) {
     for (const label of new Set(finalList.filter((c) => c.girder === gLabel).map((c) => c.carried))) {
       const mine = finalList.filter((c) => c.girder === gLabel && c.carried === label);
-      if (mine.length > 2) continue;
+      if (mine.length > 2 || mine.some((c) => c.byBar)) continue;
+      // (a load of a pound or so says nothing: none was printed for that position)
+      if (mine.some((c) => Math.max(...loadsAt(gLabel, c.position)) <= 5)) continue;
       const own = Math.min(...mine.map((c) => fit(label, loadsAt(gLabel, c.position))));
       if (own <= 0.3) continue;
       const exact = positions.filter((p) => fit(label, loadsAt(gLabel, p)) <= 0.02);
       if (exact.length === 0 || mine.some((c) => exact.some((p) => Math.abs(p - c.position) <= 0.5))) continue;
       for (const c of mine) finalList.splice(finalList.indexOf(c), 1);
       finalList.push({ girder: gLabel, carried: label, position: exact[0], connector: null });
+    }
+  }
+  // A top chord load and a bottom chord load of a hanger lie less than an inch apart; of two different trusses next to each
+  // other, each takes the load its own reaction fits (a hip and the jack drawn at the same bar).
+  for (const [gLabel] of girders) {
+    const mine = finalList.filter((c) => c.girder === gLabel);
+    for (let i = 0; i < mine.length; i++) {
+      for (let j = i + 1; j < mine.length; j++) {
+        const p = mine[i];
+        const q = mine[j];
+        if (p.carried === q.carried || Math.abs(p.position - q.position) > 1 || p.position === q.position) continue;
+        const now = fit(p.carried, loadsAt(gLabel, p.position), true) + fit(q.carried, loadsAt(gLabel, q.position), true);
+        const swapped = fit(p.carried, loadsAt(gLabel, q.position), true) + fit(q.carried, loadsAt(gLabel, p.position), true);
+        if (swapped < now - 0.1) [p.position, q.position] = [q.position, p.position];
+      }
     }
   }
   // Positions left without a truss between two positions of the same truss are part of that run (a stretch of the girder
@@ -656,7 +830,181 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       if (common.length === 1) finalList.push({ girder: gLabel, carried: common[0], position: sorted[i], connector: null });
     }
   }
+  // A last position without a truss after a run of numbered trusses (H5, H4, H3, H2 and no bar for the next): the run goes on
+  // with the next number when that truss exists and its reaction fits the load.
+  for (const [gLabel, positions] of girders) {
+    const sorted = [...positions].sort((p, q) => p - q);
+    const labelsAt = (p: number) => finalList.filter((c) => c.girder === gLabel && Math.abs(c.position - p) <= 0.5).map((c) => c.carried);
+    const parse = (l: string) => l.match(/^([A-Z]+)(\d+)$/);
+    for (const end of [sorted.length - 1, 0]) {
+      const p = sorted[end];
+      if (labelsAt(p).length > 0) continue;
+      const step = end === 0 ? 1 : -1; // looking from the free end inwards
+      const a1 = labelsAt(sorted[end + step]);
+      const a2 = labelsAt(sorted[end + 2 * step]);
+      if (a1.length !== 1 || a2.length !== 1) continue;
+      const m1 = parse(a1[0]);
+      const m2 = parse(a2[0]);
+      if (!m1 || !m2 || m1[1] !== m2[1]) continue;
+      const d = Number(m1[2]) - Number(m2[2]);
+      if (Math.abs(d) !== 1) continue;
+      const next = m1[1] + (Number(m1[2]) + d);
+      if (!job.trusses.some((t) => t.label.toUpperCase() === next) || finalList.some((c) => c.girder === gLabel && c.carried === next)) continue;
+      if (fit(next, loadsAt(gLabel, p), true) > 0.1) continue;
+      finalList.push({ girder: gLabel, carried: next, position: p, connector: null });
+    }
+  }
+  // A girder none of whose trusses could be read from bars (the trusses hang askew, a callout names each one): the trusses
+  // named near its label take the positions whose loads their hung-end reactions fit, nearest fit first.
+  for (const [gLabel, positions] of girders) {
+    if (finalList.some((c) => c.girder === gLabel)) continue;
+    let best: LayoutConnection[] = [];
+    // (the label stands once at each side of the girder, each beside the trusses of that side)
+    for (const gw of [null]) {
+      const near = new Map<string, number>();
+      for (const w of labelWords) {
+        const label = baseLabel(w.text).toUpperCase();
+        if (label === gLabel || !canBeCarried(label)) continue;
+        const d = Math.min(...labelWords.filter((x) => baseLabel(x.text).toUpperCase() === gLabel).map((x) => Math.hypot(w.x - x.x, w.y - x.y)));
+        if (d <= reach(140) && d < (near.get(label) ?? Infinity)) near.set(label, d);
+      }
+      void gw;
+      const pairs: Array<{ label: string; position: number; cost: number }> = [];
+      for (const label of near.keys()) for (const p of positions) pairs.push({ label, position: p, cost: fit(label, loadsAt(gLabel, p), true) });
+      pairs.sort((p, q) => p.cost - q.cost);
+      const usedLabels = new Set<string>();
+      const perPosition = new Map<number, number[]>();
+      const list: LayoutConnection[] = [];
+      for (const pr of pairs) {
+        if (pr.cost > 0.12 || usedLabels.has(pr.label)) continue;
+        const have = perPosition.get(pr.position) ?? [];
+        // a second truss at a position (one each side of the girder) must fit as well as the first
+        if (have.length >= 2 || (have.length === 1 && pr.cost > have[0] + 0.03)) continue;
+        perPosition.set(pr.position, [...have, have.length === 0 ? pr.cost : have[0]]);
+        usedLabels.add(pr.label);
+        list.push({ girder: gLabel, carried: pr.label, position: pr.position, connector: null });
+      }
+      // the loads of a girder grow with the reactions of the trusses it carries: trusses of about one reaction (one each
+      // side of the girder) form a group, and the groups, lightest first, take the positions from the lightest load up
+      const reactionOf = (label: string) => Math.max(0, ...job.trusses.filter((t) => t.label.toUpperCase() === label).flatMap((t) => t.supports.filter(isHungEnd).map((x) => x.down ?? 0)));
+      const labels = [...new Set(list.map((c) => c.carried))].sort((p, q) => reactionOf(p) - reactionOf(q));
+      const groups: string[][] = [];
+      for (const label of labels) {
+        const last = groups[groups.length - 1];
+        if (last && reactionOf(label) <= reactionOf(last[0]) * 1.025) last.push(label);
+        else groups.push([label]);
+      }
+      const slots = [...new Set(positions)].sort((p, q) => (loadsAt(gLabel, p)[0] ?? 0) - (loadsAt(gLabel, q)[0] ?? 0) || p - q);
+      const cost = (g: string[], p: number) => Math.min(...g.map((l) => fit(l, loadsAt(gLabel, p), true)));
+      // the groups in order on the slots in order, as many as fit, at least total cost
+      const best2: Array<Array<{ total: number; pick: number[] }>> = [];
+      for (let gi = 0; gi <= groups.length; gi++) {
+        best2.push([]);
+        for (let si = 0; si <= slots.length; si++) {
+          if (gi === 0) { best2[gi].push({ total: 0, pick: [] }); continue; }
+          let cell: { total: number; pick: number[] } | null = null;
+          if (si > 0) {
+            const skip = best2[gi][si - 1];
+            if (skip) cell = skip;
+            const take = best2[gi - 1][si - 1];
+            const c = cost(groups[gi - 1], slots[si - 1]);
+            if (take && c <= 0.15 && (!cell || take.total + c < cell.total)) cell = { total: take.total + c, pick: [...take.pick, si - 1] };
+          }
+          best2[gi].push(cell ?? { total: Infinity, pick: [] });
+        }
+      }
+      const final = best2[groups.length][slots.length];
+      if (final && final.pick.length === groups.length) {
+        list.splice(0, list.length);
+        groups.forEach((g, gi) => g.forEach((l) => list.push({ girder: gLabel, carried: l, position: slots[final.pick[gi]], connector: null })));
+      }
+      // positions whose printed loads are trivial (a load of 1 lb: none was given) take the trusses still unplaced
+      const spare = [...near.keys()].filter((l) => !list.some((c) => c.carried === l) && reactionOf(l) > 0);
+      const bare = [...new Set(positions)].filter((p) => !list.some((c) => c.position === p) && Math.max(...loadsAt(gLabel, p)) <= 5);
+      if (spare.length === bare.length && spare.length > 0) spare.forEach((l, i) => list.push({ girder: gLabel, carried: l, position: bare[i], connector: null }));
+      if (list.length > best.length) best = list;
+    }
+    // a callout "SK 75°" near the girder gives the skew of the trusses hung askew: positive for those on one side of the
+    // girder's line, negative for those on the other
+    const callouts = layout.words.map((w) => ({ w, m: w.text.match(/^SK\s*(\d+)\s*°?$/i) })).filter((x) => x.m);
+    const girderWords = labelWords.filter((x) => baseLabel(x.text).toUpperCase() === gLabel && x.angle !== undefined);
+    if (callouts.length > 0 && girderWords.length > 0) {
+      for (const c of best) {
+        const tw = labelWords.find((x) => baseLabel(x.text).toUpperCase() === c.carried);
+        if (!tw) continue;
+        const gw = girderWords.reduce((a, b) => (Math.hypot(b.x - tw.x, b.y - tw.y) < Math.hypot(a.x - tw.x, a.y - tw.y) ? b : a));
+        const call = callouts.reduce((a, b) => (Math.hypot(b.w.x - gw.x, b.w.y - gw.y) < Math.hypot(a.w.x - gw.x, a.w.y - gw.y) ? b : a));
+        if (Math.hypot(call.w.x - gw.x, call.w.y - gw.y) > reach(250)) continue;
+        const side = Math.cos(gw.angle as number) * (tw.y - gw.y) - Math.sin(gw.angle as number) * (tw.x - gw.x);
+        c.skew = (side >= 0 ? 1 : -1) * Number(call.m![1]);
+      }
+      // a truss with no name beside its bar takes the skew of the one at the same position (the other side shares it)
+      for (const c of best) if (c.skew === undefined) c.skew = best.find((o) => o !== c && o.skew !== undefined && Math.abs(o.position - c.position) <= 0.5)?.skew;
+    }
+    finalList.push(...best);
+  }
+  // The sheet marks the left end of each truss with a small triangle at that end of its bar: the end that hangs on the girder is
+  // the left end when the triangle is there, the right end when it is at the other end of the bar.
+  // (a triangle on the axis of a girder marks the end of that girder, not of the truss that ends beside it)
+  const girderBars = labelled.filter((l) => girders.has(l.label) && l.bar).map((l) => l.bar as Bar);
+  const markers = endTriangles.filter(
+    (m) => !girderBars.some((g) => Math.abs((g.axis === 'h' ? m.y : m.x) - g.c) <= 1 + g.thick / 2 && (g.axis === 'h' ? m.x : m.y) >= g.a0 - 2 && (g.axis === 'h' ? m.x : m.y) <= g.a1 + 2)
+  );
+  if (markers.length > 0) {
+    for (const c of finalList) {
+      const gBars = labelled.filter((l) => l.label === c.girder && l.bar).map((l) => l.bar as Bar);
+      if (gBars.length === 0) continue;
+      let verdict: boolean | undefined;
+      let bestD = Infinity;
+      for (const w of labelWords.filter((x) => baseLabel(x.text).toUpperCase() === c.carried)) {
+        const mine = bars
+          .filter((b) => b.thick >= MIN_THICK && distBoxToBar(w, b) <= reach(10) && gBars.some((g) => g.axis !== b.axis))
+          .sort((p, q) => distBoxToBar(w, p) - distBoxToBar(w, q))[0];
+        if (!mine) continue;
+        const ends = [mine.a0, mine.a1].map((a) => (mine.axis === 'h' ? { x: a, y: mine.c } : { x: mine.c, y: a }));
+        const girderAt = (e: { x: number; y: number }) => Math.min(...gBars.map((g) => Math.abs((g.axis === 'h' ? e.y : e.x) - g.c)));
+        const hung = girderAt(ends[0]) <= girderAt(ends[1]) ? 0 : 1;
+        if (girderAt(ends[hung]) > reach(8)) continue;
+        const near = (e: { x: number; y: number }) => markers.some((m) => Math.hypot(m.x - e.x, m.y - e.y) <= reach(6));
+        const atHung = near(ends[hung]);
+        const atOther = near(ends[1 - hung]);
+        if (atHung === atOther) continue;
+        const d = distBoxToBar(w, mine);
+        if (d < bestD) { bestD = d; verdict = atHung; }
+      }
+      if (verdict !== undefined) c.leftEnd = verdict;
+    }
+  }
   return { scale, connections: finalList, notes };
+}
+
+/** The small triangles of a layout (a truss end marker is about a point across): their centres. */
+function endMarkers(segments: Segment[]): Array<{ x: number; y: number; small: boolean }> {
+  const short = segments.filter((s) => segLen(s) > 0.3 && segLen(s) < 3);
+  const key = (x: number, y: number) => `${Math.round(x * 20)},${Math.round(y * 20)}`;
+  const at = new Map<string, Segment[]>();
+  for (const s of short) for (const k of [key(s.x1, s.y1), key(s.x2, s.y2)]) at.set(k, [...(at.get(k) ?? []), s]);
+  const out = new Map<string, { x: number; y: number; small: boolean }>();
+  for (const s of short) {
+    const other = (t: Segment, k: string) => (key(t.x1, t.y1) === k ? { x: t.x2, y: t.y2 } : { x: t.x1, y: t.y1 });
+    const b = { x: s.x2, y: s.y2 };
+    for (const t of at.get(key(b.x, b.y)) ?? []) {
+      if (t === s) continue;
+      const c = other(t, key(b.x, b.y));
+      for (const u of at.get(key(c.x, c.y)) ?? []) {
+        if (u === s || u === t) continue;
+        const d = other(u, key(c.x, c.y));
+        if (key(d.x, d.y) !== key(s.x1, s.y1)) continue;
+        const cx = (s.x1 + b.x + c.x) / 3;
+        const cy = (s.y1 + b.y + c.y) / 3;
+        const area = Math.abs((b.x - s.x1) * (c.y - s.y1) - (c.x - s.x1) * (b.y - s.y1)) / 2;
+        const per = segLen(s) + segLen(t) + segLen(u);
+        // (a flat triangle is no marker; the small ones, about a point across, are the end markers of trusses and girders)
+        if (area > 0.05) out.set(key(cx, cy), { x: cx, y: cy, small: per < 4.5 });
+      }
+    }
+  }
+  return [...out.values()];
 }
 
 /** The run of consecutive bars (sorted along the girder) spaced like the hanger positions, or null. */
@@ -701,6 +1049,8 @@ const END_TIE = 15;
 
 /** cost of reading a run against the direction the printed reactions (or the supports) give */
 const AGAINST_ENDS = 12;
+/** the same when only how the girder is supported gives the direction: a clear fit of the loads outweighs it */
+const AGAINST_HINT = 12;
 
 /** "T-5(4)" → 4, "T-4" → 1 */
 const seriesSize = (text: string) => Number(text.match(/^[^()]*\((\d+)\)/)?.[1] ?? 1);
@@ -724,6 +1074,7 @@ function linkBySeries(
   expected: number[],
   scale: number,
   mismatchAt: (carried: string, position: number) => number,
+  signedAt: (carried: string, position: number) => number | null,
   hint: 1 | -1 | null
 ): LayoutConnection[] {
   const truss = job.trusses.find((t) => t.label.toUpperCase() === girder && t.hangerLoads.length > 0);
@@ -766,11 +1117,55 @@ function linkBySeries(
     .sort((p, q) => p.c - q.c);
   // trusses hang from one side of the girder: the side whose bars and labels both add up to the hanger loads.
   // A line that runs on past the girder (a wall line merged into a bar) counts for both sides.
-  const positions = [...expected].sort((a, b) => a - b);
-  // one hanger spacing in points
-  const gaps = positions.slice(1).map((p, i) => p - positions[i]).sort((a, b) => a - b);
-  const pitch = (gaps[Math.floor(gaps.length / 2)] ?? 0) / scale;
-  for (const sideName of ['before', 'after'] as const) {
+  const allPositions = [...expected].sort((a, b) => a - b);
+  // a girder hung from on both sides carries two sets of positions that interleave (one truss each side at about the
+  // same place): each side's run is one chain of positions a spacing apart
+  const chainsOf = (): number[][] => {
+    let best: number[][] = [];
+    for (const spacing of [12, 16, 19.2, 24, 32, 48]) {
+      const chains: number[][] = [];
+      const taken = new Set<number>();
+      for (const p of allPositions) {
+        if (taken.has(p)) continue;
+        const chain = [p];
+        taken.add(p);
+        for (;;) {
+          const next = allPositions.find((q) => !taken.has(q) && Math.abs(q - chain[chain.length - 1] - spacing) <= 1.5);
+          if (next === undefined) break;
+          chain.push(next);
+          taken.add(next);
+        }
+        chains.push(chain);
+      }
+      const long = chains.filter((c) => c.length >= 3);
+      if (long.length === 2 && long.reduce((n, c) => n + c.length, 0) >= allPositions.length * 0.8 && (best.length === 0 || long.length < best.length || true)) best = long;
+    }
+    return best;
+  };
+  const sets: number[][][] = [[allPositions]];
+  const chains = chainsOf();
+  if (chains.length === 2) sets.push(chains);
+  for (const set of sets) {
+    const used = new Set<number>();
+    const out: LayoutConnection[] = [];
+    const split = set.length > 1;
+    for (const sideName of ['before', 'after'] as const) {
+      const found = readSide(set, sideName, used);
+      if (!found) continue;
+      out.push(...found.out);
+      found.chain.forEach((p) => used.add(p));
+      if (!split) break;
+    }
+    if (out.length > 0 && (!split || used.size >= allPositions.length * 0.8)) return out;
+  }
+  return [];
+
+  function readSide(candidates: number[][], sideName: 'before' | 'after', used: Set<number>): { out: LayoutConnection[]; chain: number[] } | null {
+    let result: { out: LayoutConnection[]; chain: number[]; cost: number } | null = null;
+    for (const positions of candidates.filter((c) => !c.some((p) => used.has(p)))) {
+    const gaps = positions.slice(1).map((p, i) => p - positions[i]).sort((a, b) => a - b);
+    const pitch = (gaps[Math.floor(gaps.length / 2)] ?? 0) / scale;
+    {
     const onSide = attached.filter((b) => (sideName === 'before' ? b.a0 < gBar.c - 3 : b.a1 > gBar.c + 3));
     // the printed reactions, else how the girder is supported, else both directions are tried
     // (a direction against the printed reactions must also fit the loads clearly better to win: a girder with the same
@@ -823,7 +1218,19 @@ function linkBySeries(
             for (const w of ordering) {
               for (let k = 0; k < seriesSize(w.text); k++, at++) loadMismatch += mismatchAt(baseLabel(w.text).toUpperCase(), positions[at]);
             }
-            cost += 25 * loadMismatch + (preferred !== null && ascending !== preferred ? AGAINST_ENDS : 0);
+            // (reactions that equal the loads at every position settle the direction whatever the ends say)
+            const exact = loadMismatch / Math.max(1, ordered.length) < 0.004;
+            // the reactions of a run follow its loads, so the gaps between them stay about the same from truss to truss
+            const gaps: number[] = [];
+            let slot = 0;
+            for (const w of ordering) for (let k = 0; k < seriesSize(w.text); k++, slot++) {
+              const g = signedAt(baseLabel(w.text).toUpperCase(), positions[slot]);
+              if (g !== null) gaps.push(g);
+            }
+            const mean = gaps.reduce((a, b) => a + b, 0) / Math.max(1, gaps.length);
+            const spread = gaps.length > 2 ? Math.sqrt(gaps.reduce((a, b) => a + (b - mean) ** 2, 0) / gaps.length) : 0;
+            cost += 600 * spread;
+            cost += 25 * loadMismatch + (preferred !== null && ascending !== preferred && !exact ? (haveEnds ? AGAINST_ENDS : AGAINST_HINT) : 0);
             if (!best || cost < best.cost) best = { cost, ascending, ordered, chosen: window };
           }
         }
@@ -838,7 +1245,10 @@ function linkBySeries(
       const carried = baseLabel(w.text).toUpperCase();
       for (let k = 0; k < seriesSize(w.text); k++, i++) out.push({ girder, carried, position: positions[i], connector: null });
     }
-    return out;
+    if (!result || best.cost < result.cost) result = { out, chain: positions, cost: best.cost };
+    }
+    }
+    return result;
   }
   return [];
 }

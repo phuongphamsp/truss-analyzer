@@ -235,7 +235,7 @@ export function readTrussGeometry(page: DrawingPage, truss: PdfTruss): TrussGeom
   const heelLines = verticalLines(page.segments, HEEL_GAP);
   // a truss hung from both chords at one end: its bottom chord ends square, the top chord carries the end vertical
   const hungOnTop = truss.supports.some((x) => isHungEnd(x) && x.chord === 'TC');
-  const chordForHeel = bottomChord(page, scale, drawingFloor);
+  const chordForHeel0 = bottomChord(page, scale, drawingFloor);
   for (const s of truss.supports.filter((x) => isHungEnd(x) && !(hungOnTop && x.chord === 'BC'))) {
     // Verticals starting above the joint number: the longest one within 30 points is the end (a web or a plate
     // edge is shorter). When the number sits further under the foot of the end, the nearest one within 60.
@@ -243,6 +243,8 @@ export function readTrussGeometry(page: DrawingPage, truss: PdfTruss): TrussGeom
     const above: Array<{ gap: number; span: number; x: number; lo: number; hi: number }> = []; // the number sits over the end vertical (beside a stepped chord)
     for (const w of page.words.filter((x) => !x.rot && x.str === s.joint && x.y > drawingFloor)) {
       const jx = w.x + w.w / 2;
+      // a stripe found elsewhere (a sloped bottom chord has none of its own) says nothing about the end under this joint number
+      const chordForHeel = chordForHeel0 && jx >= chordForHeel0.leftX - 25 && jx <= chordForHeel0.rightX + 25 ? chordForHeel0 : null;
       for (const v of heelLines) {
         if (Math.abs(v.x - jx) > (chordForHeel ? 25 : 12)) continue;
         // the end of the truss is the end of its bottom chord: a vertical anywhere else is a web or a plate edge
@@ -274,7 +276,21 @@ export function readTrussGeometry(page: DrawingPage, truss: PdfTruss): TrussGeom
         .map((w) => { const two = w.str.match(/^(\d+)-(\d+)$/); return two ? Number(two[1]) + Number(two[2]) / 16 : fisToInches(w.str); })
         .filter((v): v is number => v !== null && Math.abs(v - pick.span) > 0.1 && Math.abs(v - pick.span) <= 0.5)
         .sort((a, b) => Math.abs(a - pick.span) - Math.abs(b - pick.span))[0];
-      heelByJoint[s.joint] = printed ?? snapToDimension(page, pick.span);
+      // an end taller than its drawn vertical (the vertical stops at a plate): the sheet prints the height with its own dimension
+      // line, as long as the printed value and starting at the foot of the end
+      const dimmed = printed !== undefined || printedAs(pick.span) ? undefined : page.words
+        .filter((w) => w.rot && Math.abs(w.x - pick.x) <= 30 && w.y >= pick.lo - 15 && w.y <= pick.hi + 15)
+        .map((w) => { const two = w.str.match(/^(\d+)-(\d+)$/); return two ? Number(two[1]) + Number(two[2]) / 16 : fisToInches(w.str); })
+        .filter((v): v is number => v !== null && v - pick.span > 0.5 && v - pick.span <= 8)
+        .find((v) => vlines.some((l) => Math.abs(l.x - pick.x) <= 40 && l.runs.some(([a, b]) => Math.abs((b - a) * scale - v) <= 0.15 && (Math.abs(a - pick.lo) <= 1.5 || Math.abs(b - pick.lo) <= 1.5))));
+      // the vertical of the end is drawn a little outside the bottom chord end and the picked piece is a plate edge: the end is the vertical
+      // starting at the same foot whose length is printed on the sheet as a vertical dimension
+      const outer = printed !== undefined || dimmed !== undefined || printedAs(pick.span) ? undefined : page.words
+        .filter((w) => w.rot && Math.abs(w.x - pick.x) <= 120)
+        .map((w) => { const two = w.str.match(/^(\d+)-(\d+)$/); return two ? Number(two[1]) + Number(two[2]) / 16 : fisToInches(w.str); })
+        .filter((v): v is number => v !== null && v > pick.span + 8)
+        .find((v) => vlines.some((l) => Math.abs(l.x - pick.x) <= 8 && l.runs.some(([a, b]) => Math.abs((b - a) * scale - v) <= 0.15 && Math.abs(a - pick.lo) <= 1.5)));
+      heelByJoint[s.joint] = printed ?? dimmed ?? outer ?? snapToDimension(page, pick.span);
     }
   }
 

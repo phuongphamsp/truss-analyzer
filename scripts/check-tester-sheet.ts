@@ -34,6 +34,14 @@ const open = (file: string) =>
 /** the species token of a spec string such as "2x8 1950F 1.7E SPF" */
 const speciesOf = (spec: string | undefined) => spec?.trim().split(/\s+/).pop()?.toUpperCase();
 
+/** the tester may write alternatives ("DF or SPF"): the species matches when it is one of them */
+const speciesMatches = (spec: string | undefined, cell: unknown) =>
+  String(cell ?? '')
+    .toUpperCase()
+    .split(/\s*(?:\bOR\b|\/|,)\s*/)
+    .map((x) => x.trim())
+    .includes(speciesOf(spec) ?? '');
+
 async function main() {
   const doc = await open(engFile);
   const job = parsePdfJob(await extractPdfPages(doc));
@@ -81,7 +89,7 @@ async function main() {
     const p = buildSSTPayload(g, c, region) as any;
     const cm = p.carriedMembers[0];
     const gm = p.carryingMember;
-    check(`${tag} girder species`, speciesOf(getGirderSpecies(g)) === String(row['Girder: species']).toUpperCase(), `PDF ${getGirderSpecies(g)}`);
+    check(`${tag} girder species`, speciesMatches(getGirderSpecies(g), row['Girder: species']), `PDF ${getGirderSpecies(g)}`);
     check(`${tag} girder bottom chord width`, near(gm.width, num(row['Girder: bottom chord width (in)'])), `PDF ${gm.width}`);
     check(`${tag} girder bottom chord depth`, near(gm.depth, num(row['Girder: bottom chord depth (in)'])), `PDF ${gm.depth}`);
     check(`${tag} girder plies`, gm.ply === num(row['Girder: plies']), `PDF ${gm.ply}`);
@@ -91,13 +99,13 @@ async function main() {
       check(`${tag} king width`, near(gm.kingWidth, num(row['King width (in)'])), `PDF ${gm.kingWidth}`);
       check(`${tag} king height`, near(gm.kingHeight, num(row['King height (in)']), 0.5), `PDF ${gm.kingHeight}`);
     }
-    check(`${tag} carried species`, speciesOf(getCarriedSpecies(c)) === String(row['Carried: species']).toUpperCase(), `PDF ${getCarriedSpecies(c)}`);
+    check(`${tag} carried species`, speciesMatches(getCarriedSpecies(c), row['Carried: species']), `PDF ${getCarriedSpecies(c)}`);
     check(`${tag} carried bottom chord width`, near(cm.width, num(row['Carried: bottom chord width (in)'])), `PDF ${cm.width}`);
     check(`${tag} carried plies`, cm.ply === num(row['Carried: plies']), `PDF ${cm.ply}`);
     check(`${tag} heel`, near(cm.depth, num(row['Heel height (in)'])), `PDF ${cm.depth}, tester ${num(row['Heel height (in)'])}`);
     check(`${tag} download`, near(cm.loads.load, num(row['Download (lb)']), 1), `PDF ${cm.loads.load}`);
     check(`${tag} uplift`, near(cm.loads.uplift, num(row['Uplift (lb)']), 1), `PDF ${cm.loads.uplift}`);
-    check(`${tag} skew`, near(cm.angle.skewAngle, num(row['Skew (deg)']), 0.5), `PDF ${cm.angle.skewAngle}`);
+    check(`${tag} skew`, near(cm.angle.skewAngle, Math.abs(num(row['Skew (deg)'])), 0.5), `PDF ${cm.angle.skewAngle}`);
     check(`${tag} slope`, near(cm.angle.slopeAngle, num(row['Slope (deg)']), 0.5), `PDF ${cm.angle.slopeAngle}`);
     // uplift duration, when the tester named one ("Short Term (1.15)" / "Standard Term (1.00)")
     const note = String(row['Uplift duration'] ?? row['Uplift load case / note'] ?? '');

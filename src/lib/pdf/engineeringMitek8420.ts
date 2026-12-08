@@ -34,6 +34,8 @@ const J = '(?:[A-Z]{1,2}|\\d{1,3})';
 const BEARING_ROW = new RegExp(
   `(?:^|\\s)(${J}(?:\\([A-Z]\\))?)\\s+(-?\\d+)\\s+(-?\\d+)\\s+(-?\\d+)\\s+(-?\\d+)\\s+(-?\\d+)\\s+(MECHANICAL|HANGER BY OTHERS|[\\d-]+)(?:\\s+[\\d-]+)?`
 );
+// newer versions print the table beside the lumber rows, the joint letter glued to the species ("DF or SPFG   254 ...")
+const BEARING_ROW_GLUED = new RegExp(BEARING_ROW.source.replace('(?:^|\\s)', '(?:^|\\s|SPF|SP|DF|HF)'));
 // the location is feet-inches-sixteenths ("4-8-12") or, under a foot, inches-sixteenths ("8-12")
 // columns LC1, MAX-, MAX+: a "---" is an empty column (a girder with only an upward load has its value under MAX+)
 const CONCENTRATED_ROW = new RegExp(`(?:^|\\s)(${J})\\s+(\\d+-\\d+(?:-\\d+)?)\\s+(-?\\d+|---)\\s+(-?\\d+|---)\\s+(-?\\d+|---)`);
@@ -54,8 +56,10 @@ function readUpliftSources(lines: string[]): Map<string, 'standard' | 'short' | 
     if (!m || out.has(m[1])) continue;
     // minimum of each component: snow, live, permanent live, wind, dead, soil
     const mins = [3, 5, 7, 9, 11, 13].map((k) => Number(m[k]));
+    // the component that pulls up hardest decides: snow or dead is standard term, any other (live, wind, soil) short term
+    const lowest = Math.min(...mins);
     const [snow, , , , dead] = mins;
-    out.set(m[1], Math.min(...mins) < 0 ? (snow < 0 || dead < 0 ? 'standard' : 'short') : null);
+    out.set(m[1], lowest < 0 ? (lowest === snow || lowest === dead ? 'standard' : 'short') : null);
   }
   return out;
 }
@@ -149,7 +153,7 @@ function chordSpec(rows: LumberRow[]): PdfLumberSpec | null {
 function parsePage(lines: string[], pageNumber: number): PdfTruss | null {
   const h = lines.findIndex((l) => /JOB NAME\s+TRUSS NAME\s+QUANTITY/.test(l));
   if (h < 0) return null;
-  const row = lines.slice(h + 1, h + 4).map((l) => l.match(HEADER_ROW)).find(Boolean);
+  const row = lines.slice(h + 1, h + 8).map((l) => l.match(HEADER_ROW)).find(Boolean);
   if (!row) return null;
 
   const t: PdfTruss = {
@@ -170,10 +174,12 @@ function parsePage(lines: string[], pageNumber: number): PdfTruss | null {
   // --- bearings table ---
   const supports: PdfSupport[] = [];
   const tableAt = lines.findIndex((l) => /JT\s+VERT\s+HORZ\s+DOWN\s+HORZ\s+UPLIFT/.test(l));
-  if (tableAt >= 0) {
+  // the glued reading only where the plain one finds no bearing
+  for (const glued of [false, true]) {
+    if (tableAt < 0 || supports.length > 0) break;
     for (let i = tableAt + 1; i < lines.length; i++) {
       if (/UNFACTORED|SEE MITEK|PROVIDE ANCHORAGE|BEARING MATERIAL/.test(lines[i])) break;
-      const m = lines[i].match(BEARING_ROW);
+      const m = lines[i].match(glued ? BEARING_ROW_GLUED : BEARING_ROW);
       if (m) {
         supports.push({
           joint: m[1],
@@ -221,7 +227,7 @@ function parsePage(lines: string[], pageNumber: number): PdfTruss | null {
 function sheetLabel(lines: string[]): { label: string; job: string } | null {
   const h = lines.findIndex((l) => /JOB NAME\s+TRUSS NAME\s+QUANTITY/.test(l));
   if (h < 0) return null;
-  const row = lines.slice(h + 1, h + 4).map((l) => l.match(HEADER_ROW)).find(Boolean);
+  const row = lines.slice(h + 1, h + 8).map((l) => l.match(HEADER_ROW)).find(Boolean);
   return row ? { label: row[2], job: row[1] } : null;
 }
 

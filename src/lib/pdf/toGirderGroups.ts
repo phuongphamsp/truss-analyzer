@@ -98,7 +98,7 @@ function treDataFor(t: PdfTruss, hangers: NonNullable<TreData['hangers']>): TreD
  * The hung-end support of a carried truss for a girder load: on the same chord as the load when the sheets
  * say which chord each is on (a truss can hang from both chords of a girder), the reaction closest to the load.
  */
-function hungSupport(t: PdfTruss, load: number, chord: 'TC' | 'BC' | null): PdfSupport | null {
+function hungSupport(t: PdfTruss, load: number, chord: 'TC' | 'BC' | null, leftEnd?: boolean): PdfSupport | null {
   const ends = t.supports.filter(isHungEnd);
   const sameChord = chord ? ends.filter((s) => s.chord === chord) : [];
   // no end on that chord pushes down: a hung end on it that only pulls (a hip jack) is the one the load comes from
@@ -107,7 +107,14 @@ function hungSupport(t: PdfTruss, load: number, chord: 'TC' | 'BC' | null): PdfS
   const onTop = !chord ? [...ends, ...t.supports.filter(isUpliftHungEnd)].filter((s) => s.chord === 'TC') : [];
   const pool = sameChord.length > 0 ? sameChord : pulling.length > 0 ? pulling : onTop.length > 0 ? onTop : ends;
   if (pool.length === 0) return null;
-  return pool.reduce((best, s) => (Math.abs((s.down as number) - load) < Math.abs((best.down as number) - load) ? s : best));
+  const nearest = pool.reduce((best, s) => (Math.abs((s.down as number) - load) < Math.abs((best.down as number) - load) ? s : best));
+  // two ends that carry the same load (a symmetric truss): the layout marks the left end of each truss with a triangle (tester)
+  if (leftEnd !== undefined) {
+    const tied = pool.filter((s) => Math.abs((s.down as number) - load) <= Math.abs((nearest.down as number) - load) + Math.max(load, 1) * 0.02);
+    const marked = tied.filter((s) => (s.joint === t.leftJoint) === leftEnd);
+    if (tied.length > 1 && marked.length === 1) return marked[0];
+  }
+  return nearest;
 }
 
 export function pdfToGirderGroups(job: PdfJob, links: LayoutLinks): GirderGroup[] {
@@ -125,15 +132,16 @@ export function pdfToGirderGroups(job: PdfJob, links: LayoutLinks): GirderGroup[
 
     // heel and slope of the hung end of the carried truss, read from its drawing (0 = not read).
     // On a top chord the end is cut square: its height is the chord depth over the cosine of the pitch.
-    const endOf = (carried: string, load: number, chord: 'TC' | 'BC' | null) => {
+    const endOf = (carried: string, load: number, chord: 'TC' | 'BC' | null, leftEnd?: boolean) => {
       const ct = byLabel.get(carried);
-      const support = ct ? hungSupport(ct, load, chord) : null;
+      const support = ct ? hungSupport(ct, load, chord, leftEnd) : null;
       const slope = (support && ct?.geometry?.slopeByJoint?.[support.joint]) || 0;
       // a top chord end cut twice cannot be computed (tester): its height is measured on the drawing
       const cut = (support && ct?.geometry?.cutHeelByJoint?.[support.joint]) || 0;
-      if (support && cut > 0) return { heel: cut, slope };
+      // (an end cut twice is lower than the chord is deep; a measured height as high as the chord is a wrong edge and the computed height stands)
+      const depth = ACTUAL[ct?.topChord?.size ?? '2x4']?.[1] ?? 3.5;
+      if (support && cut > 0 && cut < depth - 0.01) return { heel: cut, slope };
       if (support && ct && support.chord === 'TC' && slope > 0) {
-        const depth = ACTUAL[ct.topChord?.size ?? '2x4']?.[1] ?? 3.5;
         return { heel: Math.round((depth / Math.cos((slope * Math.PI) / 180)) * 1000) / 1000, slope };
       }
       const drawn = (support && ct?.geometry?.heelByJoint[support.joint]) || 0;
@@ -190,6 +198,14 @@ export function pdfToGirderGroups(job: PdfJob, links: LayoutLinks): GirderGroup[
       // the top chord load and the bottom chord load of one truss can sit up to an inch apart on the sheet
       .map((h) => ({ h, link: linkFor(h) }))
       .filter((r) => r.link);
+    // Two trusses at one position, one each side of the girder, may share the one load printed there: the truss left over
+    // takes a row of its own at that load (tester).
+    for (const c of links.connections.filter((x) => x.girder === gLabel)) {
+      if (rows.some((r) => r.link === c)) continue;
+      const load = g.hangerLoads.find((h) => Math.abs(h.position - c.position) <= 0.5);
+      const mates = rows.filter((r) => r.link && Math.abs(r.link.position - c.position) <= 0.5);
+      if (load && mates.length > 0 && mates.every((r) => r.h === load || r.h.position === load.position)) rows.push({ h: load, link: c });
+    }
     // A truss hung from both chords at a bottom chord load also loads the top chord there. When the girder sheet has no
     // top chord load at that position but one close by, the program added the two top chord loads and put the sum at
     // one of the positions (tester): the truss still has its top chord connection at its own position.
@@ -223,10 +239,10 @@ export function pdfToGirderGroups(job: PdfJob, links: LayoutLinks): GirderGroup[
       xInches: h.position,
       label: link!.carried,
       width: 1.5,
-      heelHeight: endOf(link!.carried, h.load, h.chord).heel,
+      heelHeight: endOf(link!.carried, h.load, h.chord, link!.leftEnd).heel,
       bearingLocation: 0,
-      angle: 90, // square: skew not read yet
-      slope: endOf(link!.carried, h.load, h.chord).slope,
+      angle: 90 + (link!.skew ?? 0), // square unless the layout says the truss hangs askew
+      slope: endOf(link!.carried, h.load, h.chord, link!.leftEnd).slope,
       chord: h.chord === 'TC' ? 1 : 2,
     }));
 
@@ -239,13 +255,13 @@ export function pdfToGirderGroups(job: PdfJob, links: LayoutLinks): GirderGroup[
 
     const carriedTrusses: CarriedTruss[] = rows.map(({ h, link }, i) => {
       const ct = byLabel.get(link!.carried);
-      const support = ct ? hungSupport(ct, h.load, h.chord) : null;
+      const support = ct ? hungSupport(ct, h.load, h.chord, link!.leftEnd) : null;
       return {
         instance: { id: `PDF_${link!.carried}_${i}`, label: link!.carried, isGirder: false },
         localX: h.position,
         spacing: null,
         treData: ct ? treDataFor(ct, []) : undefined,
-        hangerAngle: 90,
+        hangerAngle: 90 + (link!.skew ?? 0),
         hanger: hangers[i],
         // a load on the top chord hangs from the top chord piece it sits on (its size and species)
         carryingChord:
