@@ -279,10 +279,12 @@ export function readTrussGeometry(page: DrawingPage, truss: PdfTruss): TrussGeom
       // an end taller than its drawn vertical (the vertical stops at a plate): the sheet prints the height with its own dimension
       // line, as long as the printed value and starting at the foot of the end
       const dimmed = printed !== undefined || printedAs(pick.span) ? undefined : page.words
-        .filter((w) => w.rot && Math.abs(w.x - pick.x) <= 30 && w.y >= pick.lo - 15 && w.y <= pick.hi + 15)
+        .filter((w) => w.rot && Math.abs(w.x - pick.x) <= 300 && w.y >= pick.lo - 15 && w.y <= pick.hi + 15)
         .map((w) => { const two = w.str.match(/^(\d+)-(\d+)$/); return two ? Number(two[1]) + Number(two[2]) / 16 : fisToInches(w.str); })
-        .filter((v): v is number => v !== null && v - pick.span > 0.5 && v - pick.span <= 8)
-        .find((v) => vlines.some((l) => Math.abs(l.x - pick.x) <= 40 && l.runs.some(([a, b]) => Math.abs((b - a) * scale - v) <= 0.15 && (Math.abs(a - pick.lo) <= 1.5 || Math.abs(b - pick.lo) <= 1.5))));
+        .filter((v): v is number => v !== null && v - pick.span > 0.5 && v - pick.span <= 14)
+        // (the heel is measured from the underside of the bottom chord to the top of the top chord: the dimension line starts at the foot of the
+        // vertical or one chord depth below it)
+        .find((v) => vlines.some((l) => Math.abs(l.x - pick.x) <= 300 && l.runs.some(([a, b]) => Math.abs((b - a) * scale - v) <= 1 && [a, b].some((e) => Math.abs(e - pick.lo) <= 1.5 || [3.5, 5.5, 7.25, 9.25].some((d) => Math.abs(e - (pick.lo - d / scale)) <= 1.5)))));
       // the vertical of the end is drawn a little outside the bottom chord end and the picked piece is a plate edge: the end is the vertical
       // starting at the same foot whose length is printed on the sheet as a vertical dimension
       const outer = printed !== undefined || dimmed !== undefined || printedAs(pick.span) ? undefined : page.words
@@ -315,6 +317,24 @@ export function readTrussGeometry(page: DrawingPage, truss: PdfTruss): TrussGeom
     const rises = [...new Set(pitches.map((p) => p.rise))];
     const rise = best?.rise ?? (rises.length === 1 ? rises[0] : null);
     if (rise !== null) slopeByJoint[s.joint] = (Math.atan(rise / 12) * 180) / Math.PI;
+  }
+
+  // A truss hung from both chords at one end (no vertical web): its bottom chord has its own pitch, the other label of the sheet
+  // (tester: the heel of each chord is its depth over the cosine of its own pitch). Only when the bottom chord is sloped.
+  for (const s of truss.supports.filter((x) => (isHungEnd(x) || isUpliftHungEnd(x)) && x.chord === 'BC')) {
+    const topEnd = truss.supports.find((x) => (isHungEnd(x) || isUpliftHungEnd(x)) && x.chord === 'TC');
+    if (!topEnd || slopeByJoint[topEnd.joint] === undefined) continue;
+    const topRise = Math.tan((slopeByJoint[topEnd.joint] * Math.PI) / 180) * 12;
+    const joints = page.words.filter((x) => !x.rot && x.str === s.joint && x.y > drawingFloor && x.y < drawingTop);
+    // (a flat bottom chord has a stripe under its joint letters; a sloped one has none)
+    if (joints.length === 0 || (chordForHeel0 && joints.some((j) => j.x >= chordForHeel0.leftX - 25 && j.x <= chordForHeel0.rightX + 25))) continue;
+    const others = pitches.filter((p) => Math.abs(p.rise - topRise) > 0.01);
+    let best: { rise: number; d: number } | null = null;
+    for (const j of joints) for (const p of others) {
+      const d = Math.hypot(j.x - p.w.x, j.y - p.w.y);
+      if (!best || d < best.d) best = { rise: p.rise, d };
+    }
+    if (best) slopeByJoint[s.joint] = (Math.atan(best.rise / 12) * 180) / Math.PI;
   }
 
   // --- top chord end cut twice: a flat piece on top of the end vertical (tester: measured, not computed) ---

@@ -36,6 +36,7 @@ const specString = (s: PdfLumberSpec | null) => (s ? `${s.size} ${s.grade} ${s.s
 /** TRE-shaped data for a truss, reduced to what the payload builder reads. */
 function treDataFor(t: PdfTruss, hangers: NonNullable<TreData['hangers']>): TreData {
   const [width, depth] = ACTUAL[t.botChord?.size ?? '2x4'] ?? [1.5, 3.5];
+  // (the height of a king post is measured from the top of the bottom chord, the drawing measures from its underside: tester)
   const members: NonNullable<TreData['members']> = t.botChord
     ? [
         ...(t.geometry?.webs ?? []).map((w, i) => ({
@@ -47,7 +48,7 @@ function treDataFor(t: PdfTruss, hangers: NonNullable<TreData['hangers']>): TreD
           width: 1.5,
           depth: w.depth,
           // faces widened by the drawing's resolution so a truss that exactly fills the web still fits
-          coords: [{ x: w.left - FACE_SLACK, y: 0 }, { x: w.left - FACE_SLACK, y: w.topLeft }, { x: w.right + FACE_SLACK, y: w.topRight }, { x: w.right + FACE_SLACK, y: 0 }],
+          coords: [{ x: w.left - FACE_SLACK, y: 0 }, { x: w.left - FACE_SLACK, y: w.topLeft - depth }, { x: w.right + FACE_SLACK, y: w.topRight - depth }, { x: w.right + FACE_SLACK, y: 0 }],
           isStructural: true,
         })),
         {
@@ -145,6 +146,10 @@ export function pdfToGirderGroups(job: PdfJob, links: LayoutLinks): GirderGroup[
         return { heel: Math.round((depth / Math.cos((slope * Math.PI) / 180)) * 1000) / 1000, slope };
       }
       const drawn = (support && ct?.geometry?.heelByJoint[support.joint]) || 0;
+      // a sloped bottom chord of a truss hung from both chords: its end is as high as the chord is deep over the cosine of its pitch
+      if (support && ct && support.chord === 'BC' && slope > 0) {
+        return { heel: Math.round(((ACTUAL[ct.botChord?.size ?? '2x4']?.[1] ?? 3.5) / Math.cos((slope * Math.PI) / 180)) * 1000) / 1000, slope };
+      }
       // a truss hung from both chords at one end: its bottom chord ends square, as high as the chord
       if (!drawn && support && ct && support.chord === 'BC' && ct.supports.some((x) => isHungEnd(x) && x.chord === 'TC')) {
         return { heel: ACTUAL[ct.botChord?.size ?? '2x4']?.[1] ?? 3.5, slope: 0 };
