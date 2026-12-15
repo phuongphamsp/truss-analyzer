@@ -730,7 +730,16 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
   // girder that is still without a truss and that its reaction fits best.
   const girdersWithBar = labelled.filter((l) => girders.has(l.label) && l.bar);
   const angledWords = labelWords.filter((w) => w.angle !== undefined && Math.abs(Math.sin(2 * w.angle)) > 0.1);
-  const free = (girder: string) => girders.get(girder)!.filter((p) => !finalList.some((c) => c.girder === girder && Math.abs(c.position - p) <= 0.5));
+  // (a position taken by a jack read from its bar is still free for a hip when the jack fits it poorly and a neighbouring load,
+  // an inch or so away and still unlinked, suits the jack: the jack hangs there, from its bottom chord, and the hip at its own load)
+  const jackMovesAway = (girder: string, p: number) => {
+    const taken = finalList.filter((c) => c.girder === girder && Math.abs(c.position - p) <= 0.5);
+    if (taken.length !== 1 || taken[0].byBar) return false;
+    const c = taken[0];
+    const alt = (girders.get(girder) ?? []).filter((q) => q !== p && Math.abs(q - p) <= 1.5 && !finalList.some((o) => o.girder === girder && Math.abs(o.position - q) <= 0.5));
+    return alt.some((q) => fit(c.carried, loadsAt(girder, q), true) <= 0.75 && fit(c.carried, loadsAt(girder, q), true) < fit(c.carried, loadsAt(girder, p), true) + 0.5);
+  };
+  const free = (girder: string) => girders.get(girder)!.filter((p) => !finalList.some((c) => c.girder === girder && Math.abs(c.position - p) <= 0.5) || jackMovesAway(girder, p));
   const landings = new Map<string, LayoutWord[]>();
   const wordCandidates = new Map<LayoutWord, Map<string, number>>();
   for (const w of angledWords) {
@@ -773,6 +782,12 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
     const pick = sorted.find(([g, d]) => d < 1000 && room(g) > 0) ?? [...sorted].filter(([, d]) => d < 1000).sort((p, q) => room(q[0]) - room(p[0]) || p[1] - q[1])[0] ?? sorted[0];
     landed.set(pick[0], (landed.get(pick[0]) ?? 0) + 1);
     landings.set(pick[0], [...(landings.get(pick[0]) ?? []), w]);
+    // a hip drawn at the corner where two girders meet hangs from both: the other girder, about as near, with a load it fits
+    for (const [g, d] of sorted) {
+      if (g === pick[0] || d >= 1000 || d > pick[1] + 10 || room(g) <= 0) continue;
+      landed.set(g, (landed.get(g) ?? 0) + 1);
+      landings.set(g, [...(landings.get(g) ?? []), w]);
+    }
   }
   for (const [girder, words] of landings) {
     for (const w of words) {
@@ -782,6 +797,14 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       const position = [...open].sort((p, q) => fit(carried, loadsAt(girder, p), true) - fit(carried, loadsAt(girder, q), true))[0];
       finalList.push({ girder, carried, position, connector: null });
     }
+  }
+  // Two trusses on one position, one of them a jack read from its bar, the other a hip that took its load: the jack goes to the free load beside it.
+  for (const c of finalList) {
+    if (c.byBar) continue;
+    const twin = finalList.find((o) => o !== c && o.girder === c.girder && o.carried !== c.carried && Math.abs(o.position - c.position) <= 0.5);
+    if (!twin) continue;
+    const alt = (girders.get(c.girder) ?? []).filter((q) => Math.abs(q - c.position) > 0.5 && Math.abs(q - c.position) <= 1.5 && !finalList.some((o) => o.girder === c.girder && Math.abs(o.position - q) <= 0.5));
+    if (alt.length > 0) c.position = alt.sort((p, q) => fit(c.carried, loadsAt(c.girder, p), true) - fit(c.carried, loadsAt(c.girder, q), true))[0];
   }
   // A truss whose hung-end reaction is exactly a load of the girder, linked only where the loads do not fit it, belongs at
   // that load (a hip girder hung among a run of jacks is drawn at the end of the run, not at its own hanger).
@@ -1202,10 +1225,19 @@ function linkBySeries(
         // of the bars it counts).
         for (let i0 = 0; i0 < beside.length; i0++) {
           for (let i1 = i0; i1 < beside.length; i1++) {
-            const window = beside.slice(i0, i1 + 1);
+            // (a label of some other truss may stand among them: up to two labels inside the stretch can be passed over, at a price)
+            const inner = beside.slice(i0 + 1, i1);
+            const variants: Array<{ window: LayoutWord[]; skips: number }> = [];
+            for (let mask = 0; mask < 1 << Math.min(inner.length, 8); mask++) {
+              let skips = 0;
+              for (let m = mask; m > 0; m >>= 1) skips += m & 1;
+              if (skips > 2) continue;
+              variants.push({ skips, window: [beside[i0], ...inner.filter((_, k) => !((mask >> k) & 1)), ...(i1 > i0 ? [beside[i1]] : [])] });
+            }
+            for (const { window, skips } of variants) {
             if (window.reduce((n, w) => n + seriesSize(w.text), 0) !== ordered.length) continue;
             let first = 0;
-            let cost = 0;
+            let cost = skips * 40;
             for (const w of window) {
               const covered = ordered.slice(first, first + seriesSize(w.text));
               cost += Math.abs(alongOf(w) - covered.reduce((sum, bar) => sum + bar.c, 0) / covered.length);
@@ -1232,6 +1264,7 @@ function linkBySeries(
             cost += 600 * spread;
             cost += 25 * loadMismatch + (preferred !== null && ascending !== preferred && !exact ? (haveEnds ? AGAINST_ENDS : AGAINST_HINT) : 0);
             if (!best || cost < best.cost) best = { cost, ascending, ordered, chosen: window };
+            }
           }
         }
       }

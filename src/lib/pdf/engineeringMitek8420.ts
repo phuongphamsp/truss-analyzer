@@ -28,6 +28,20 @@ export function isMitek8420(pages: PdfPageText[]): boolean {
 // the job name may hold spaces ("THORNBURN H"): the truss name is the token before quantity and ply
 const HEADER_ROW = /^(.+?)\s+(\S+)\s+(\d+)\s+(\d+)(?:\s|$)/;
 
+/** the row itself ends with the ply count; a job name ("William Blake 1623 9 St NW") or the page footer goes on after its numbers */
+const HEADER_ROW_ONLY = /^(.+?)\s+(\S+)\s+(\d+)\s+(\d+)\s*$/;
+
+/**
+ * The row under the header. A job name with two numbers ("William Blake 1623 9 St NW") also fits the loose pattern, so a
+ * line that is nothing but job, truss, quantity and ply wins; failing that, one with a possible quantity and ply count.
+ */
+function headerRow(candidates: string[]): RegExpMatchArray | undefined {
+  const only = candidates.map((l) => l.match(HEADER_ROW_ONLY)).find((m) => m !== null);
+  if (only) return only;
+  const rows = candidates.map((l) => l.match(HEADER_ROW)).filter((m): m is RegExpMatchArray => m !== null);
+  return rows.find((m) => Number(m[3]) <= 999 && Number(m[4]) <= 6) ?? rows[0];
+}
+
 // a joint is a letter ("F") or, in older versions, a number ("12")
 const J = '(?:[A-Z]{1,2}|\\d{1,3})';
 
@@ -153,7 +167,7 @@ function chordSpec(rows: LumberRow[]): PdfLumberSpec | null {
 function parsePage(lines: string[], pageNumber: number): PdfTruss | null {
   const h = lines.findIndex((l) => /JOB NAME\s+TRUSS NAME\s+QUANTITY/.test(l));
   if (h < 0) return null;
-  const row = lines.slice(h + 1, h + 8).map((l) => l.match(HEADER_ROW)).find(Boolean);
+  const row = headerRow(lines.slice(h + 1, h + 8));
   if (!row) return null;
 
   const t: PdfTruss = {
@@ -227,16 +241,39 @@ function parsePage(lines: string[], pageNumber: number): PdfTruss | null {
 function sheetLabel(lines: string[]): { label: string; job: string } | null {
   const h = lines.findIndex((l) => /JOB NAME\s+TRUSS NAME\s+QUANTITY/.test(l));
   if (h < 0) return null;
-  const row = lines.slice(h + 1, h + 8).map((l) => l.match(HEADER_ROW)).find(Boolean);
+  const row = headerRow(lines.slice(h + 1, h + 8));
   return row ? { label: row[2], job: row[1] } : null;
+}
+
+const HEADER_MARK = /JOB NAME\s+TRUSS NAME\s+QUANTITY/;
+
+/**
+ * Lines under the header that fit the truss row but are printed on most pages: the job name and address
+ * ("William Blake 1623 9 St NW"). The row of a truss changes from sheet to sheet, so a line that does not is no truss row.
+ * Needs at least three sheets to compare.
+ */
+function repeatedRows(pages: string[][]): Set<string> {
+  const seen = new Map<string, number>();
+  let sheets = 0;
+  for (const lines of pages) {
+    const h = lines.findIndex((l) => HEADER_MARK.test(l));
+    if (h < 0) continue;
+    sheets++;
+    for (const l of new Set(lines.slice(h + 1, h + 8))) if (HEADER_ROW.test(l)) seen.set(l, (seen.get(l) ?? 0) + 1);
+  }
+  const out = new Set<string>();
+  if (sheets >= 3) for (const [l, n] of seen) if (n > sheets / 2) out.add(l);
+  return out;
 }
 
 export function parseMitek8420(pages: PdfPageText[]): PdfJob {
   let jobName = '';
+  const notes: string[] = [];
+  const boilerplate = repeatedRows(pages.map((pg) => pg.lines.map((l) => l.text)));
   // a sheet can run over several pages ("CONTINUED ON PAGE 2"): consecutive pages of one truss are read as one
   const sheets: Array<{ label: string; page: number; lines: string[] }> = [];
   for (const page of pages) {
-    const lines = page.lines.map((l) => l.text);
+    const lines = page.lines.map((l) => l.text).filter((l) => !boilerplate.has(l));
     const head = sheetLabel(lines);
     if (!head) continue;
     jobName = jobName || head.job;
@@ -245,5 +282,8 @@ export function parseMitek8420(pages: PdfPageText[]): PdfJob {
     else sheets.push({ label: head.label, page: page.page, lines: [...lines] });
   }
   const trusses = sheets.map((sh) => parsePage(sh.lines, sh.page)).filter((t): t is PdfTruss => t !== null);
-  return { format: 'mitek-canada', jobName, trusses };
+  // every sheet came out with one name although the pages carry several trusses: the name was probably read from the wrong line
+  const headed = pages.filter((pg) => pg.lines.some((l) => HEADER_MARK.test(l.text))).length;
+  if (headed >= 3 && sheets.length === 1) notes.push(`All ${headed} sheets were read as one truss ("${sheets[0].label}"); the truss name may have been read from the wrong line.`);
+  return { format: 'mitek-canada', jobName, trusses, ...(notes.length ? { notes } : {}) };
 }

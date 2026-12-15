@@ -113,4 +113,6 @@ export interface PdfJob {
   regionHint?: { region: 'us' | 'can'; evidence: string[] } | null;
   jobName: string;
   trusses: PdfTruss[];
+  /** things worth telling the user about how the sheets were read */
+  notes?: string[];
 }
