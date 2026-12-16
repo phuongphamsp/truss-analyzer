@@ -162,6 +162,21 @@ function originX(page: DrawingPage): number | null {
   return ticks[0] ?? null;
 }
 
+/** The ticks of the top dimension row whose position is printed above them (the running total from the left bearing), with that position. */
+function dimensionTicks(page: DrawingPage, origin: number, scale: number): Array<{ x: number; inches: number }> {
+  const found: Array<{ x: number; inches: number }> = [];
+  for (const w of page.words) {
+    if (w.rot) continue;
+    const inches = fisToInches(w.str);
+    if (inches === null) continue;
+    const center = w.x + w.w / 2;
+    const tick = page.segments.find((t) => Math.abs(t.x1 - t.x2) < OPEN && segmentLength(t) < 6 && Math.abs((t.y1 + t.y2) / 2 - w.y) < 8 && Math.abs(t.x1 - center) <= 0.6);
+    // the printed total must agree with where the tick stands (a label of a span can stand over a tick by chance)
+    if (tick && Math.abs((tick.x1 - origin) * scale - inches) <= 1.5) found.push({ x: tick.x1, inches });
+  }
+  return found;
+}
+
 /** No overhang: the left bearing is the left end of the first dimension of the top dimension row. */
 function firstDimensionStart(page: DrawingPage): number | null {
   const dims = page.words.filter((w) => !w.rot && fisToInches(w.str) !== null);
@@ -380,6 +395,9 @@ export function readTrussGeometry(page: DrawingPage, truss: PdfTruss): TrussGeom
   // no dimension ticks to read the left bearing from (Canadian sheets): the left end of the bottom chord
   const origin = originX(page) ?? chord?.leftX ?? null;
   if (origin !== null && chord) {
+    const ticks = dimensionTicks(page, origin, scale);
+    // a face drawn on a dimension tick is at the printed position (the points of a drawing are a little coarser than the inches)
+    const snap = (x: number) => ticks.find((t) => Math.abs(t.x - x) <= 0.3)?.inches ?? (x - origin) * scale;
     const standing = vlines.flatMap((v) =>
       v.runs
         .filter(([lo, hi]) => lo >= chord.baseY + chord.depthPts - 1 && lo <= chord.baseY + chord.depthPts + 1 && hi - lo > 8)
@@ -391,8 +409,8 @@ export function readTrussGeometry(page: DrawingPage, truss: PdfTruss): TrussGeom
         const depth = nearestDepth((b.x - a.x) * scale);
         if (depth === null) continue;
         webs.push({
-          left: (a.x - origin) * scale,
-          right: (b.x - origin) * scale,
+          left: snap(a.x),
+          right: snap(b.x),
           depth,
           topLeft: (a.top - chord.baseY) * scale,
           topRight: (b.top - chord.baseY) * scale,
