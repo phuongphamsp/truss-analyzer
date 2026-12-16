@@ -431,7 +431,10 @@ export function buildSSTPayload(
 
   // Detect king post (vertical web) under this carried truss: the whole truss must fit
   // inside the vertical. connectionX = localX (center of the carried truss) along the girder.
-  const kingPost = findKingPost(group.girder.treData?.members, carried.localX, carriedFootprintWidth(carried));
+  // (a truss hung from the top chord of the girder does not stand on a vertical web: tester)
+  const kingPost = onTopChord
+    ? { hasKingPost: false, kingWidth: 0, kingHeight: 0 }
+    : findKingPost(group.girder.treData?.members, carried.localX, carriedFootprintWidth(carried));
 
   // kingHeight: use actual vertical segment height if king post found,
   // otherwise 0 (no king post = no vertical height to report).

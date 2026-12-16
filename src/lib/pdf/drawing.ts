@@ -171,9 +171,9 @@ function firstDimensionStart(page: DrawingPage): number | null {
 }
 
 /** y (points) of the underside of the bottom chord and the chord depth: the lowest pair of horizontal lines a lumber depth apart. */
-function bottomChord(page: DrawingPage, scale: number, floor = 0): { baseY: number; depthPts: number; leftX: number; rightX: number; ends: number[] } | null {
+function bottomChord(page: DrawingPage, scale: number, floor = 0, ceiling = Infinity): { baseY: number; depthPts: number; leftX: number; rightX: number; ends: number[] } | null {
   // only the drawing: the tables below it have pairs of lines about a lumber depth apart too. Page borders run edge to edge.
-  const lines = horizontalLines(page.segments, page.width * 0.92).filter((l) => l.y > floor).sort((a, b) => a.y - b.y);
+  const lines = horizontalLines(page.segments, page.width * 0.92).filter((l) => l.y > floor && l.y < ceiling).sort((a, b) => a.y - b.y);
   // the bottom chord is the longest stripe of two lines a lumber depth apart (a plate outline or a flat top chord is shorter or higher)
   let best: { baseY: number; depthPts: number; leftX: number; rightX: number; overlap: number } | null = null;
   // a bottom chord that steps up or down is drawn as several stripes: each has its own ends
@@ -235,7 +235,7 @@ export function readTrussGeometry(page: DrawingPage, truss: PdfTruss): TrussGeom
   const heelLines = verticalLines(page.segments, HEEL_GAP);
   // a truss hung from both chords at one end: its bottom chord ends square, the top chord carries the end vertical
   const hungOnTop = truss.supports.some((x) => isHungEnd(x) && x.chord === 'TC');
-  const chordForHeel0 = bottomChord(page, scale, drawingFloor);
+  const chordForHeel0 = bottomChord(page, scale, drawingFloor, drawingTop + 8);
   for (const s of truss.supports.filter((x) => isHungEnd(x) && !(hungOnTop && x.chord === 'BC'))) {
     // Verticals starting above the joint number: the longest one within 30 points is the end (a web or a plate
     // edge is shorter). When the number sits further under the foot of the end, the nearest one within 60.
@@ -365,7 +365,7 @@ export function readTrussGeometry(page: DrawingPage, truss: PdfTruss): TrussGeom
 
   // --- vertical webs: two vertical faces one lumber depth apart, standing on the bottom chord ---
   const webs: VerticalWeb[] = [];
-  const chord = bottomChord(page, scale, drawingFloor);
+  const chord = bottomChord(page, scale, drawingFloor, drawingTop + 8);
   // no dimension ticks to read the left bearing from (Canadian sheets): the left end of the bottom chord
   const origin = originX(page) ?? chord?.leftX ?? null;
   if (origin !== null && chord) {
