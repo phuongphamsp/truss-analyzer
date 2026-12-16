@@ -344,6 +344,18 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       const stub = b.a1 - b.a0 < minLength ? 6 : 0;
       found.push({ bar: b, score: d + Math.abs(b.thick - want) * 2 + alongText + stub });
     }
+    // a label written just past the end of a short bar (a small drawing, a bar a few points long): in line with it
+    if (found.length === 0) {
+      const box = wordBox(w);
+      const inLine = w.rotated ? 'v' : 'h';
+      for (const b of bars) {
+        if (b.thick < MIN_THICK || b.axis !== inLine) continue;
+        const across = inLine === 'h' ? Math.max(box.y0 - b.c, b.c - box.y1, 0) : Math.max(box.x0 - b.c, b.c - box.x1, 0);
+        const gap = inLine === 'h' ? Math.max(b.a0 - box.x1, box.x0 - b.a1, 0) : Math.max(b.a0 - box.y1, box.y0 - b.a1, 0);
+        if (across > reach(3) || gap > reach(12) || b.a1 - b.a0 < minLength) continue;
+        found.push({ bar: b, score: gap + across + Math.abs(b.thick - want) * 2 });
+      }
+    }
     return found.sort((p, q) => p.score - q.score).map((x) => x.bar);
   };
   const barOf = (w: LayoutWord, ply: number): Bar | null => barsOf(w, ply)[0] ?? null;

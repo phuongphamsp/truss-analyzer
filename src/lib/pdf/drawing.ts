@@ -38,6 +38,12 @@ const HEEL_GAP = 4; // points: plates drawn over an end vertical break it into p
 const END_TOLERANCE = 3; // points: the outer face of an end vertical lines up with the end of the bottom chord
 const DEPTH_TOLERANCE = 0.3; // inches: the drawn face spacing vs the lumber depth
 
+/** the depth of the bottom chord lumber the sheet lists ("2x6" is 5.5 inches), when it is one of the usual sizes */
+const chordDepth = (truss: PdfTruss): number | undefined => {
+  const m = truss.botChord?.size.match(/^\d+x(\d+)$/);
+  return m ? ({ 4: 3.5, 6: 5.5, 8: 7.25, 10: 9.25, 12: 11.25 } as Record<string, number>)[m[1]] : undefined;
+};
+
 const nearestDepth = (inches: number): number | null => {
   const d = DEPTHS.find((x) => Math.abs(x - inches) <= DEPTH_TOLERANCE);
   return d ?? null;
@@ -282,6 +288,8 @@ export function readTrussGeometry(page: DrawingPage, truss: PdfTruss): TrussGeom
         .filter((w) => w.rot && Math.abs(w.x - pick.x) <= 300 && w.y >= pick.lo - 15 && w.y <= pick.hi + 15)
         .map((w) => { const two = w.str.match(/^(\d+)-(\d+)$/); return two ? Number(two[1]) + Number(two[2]) / 16 : fisToInches(w.str); })
         .filter((v): v is number => v !== null && v - pick.span > 0.5 && v - pick.span <= 14)
+        // a height that is the drawn vertical of another end of the bottom chord is that end's height, not this one's
+        .filter((v) => !(chordForHeel0?.ends ?? []).some((e) => Math.abs(e - pick.x) > END_TOLERANCE && heelLines.some((l) => Math.abs(l.x - e) <= END_TOLERANCE && l.runs.some(([lo2, hi2]) => (hi2 - lo2) * scale >= v - 0.15 && (hi2 - lo2) * scale <= v + 7 /* (a bearing block under the end adds to the vertical) */))))
         // (the heel is measured from the underside of the bottom chord to the top of the top chord: the dimension line starts at the foot of the
         // vertical or one chord depth below it)
         .find((v) => vlines.some((l) => Math.abs(l.x - pick.x) <= 300 && l.runs.some(([a, b]) => Math.abs((b - a) * scale - v) <= 1 && [a, b].some((e) => Math.abs(e - pick.lo) <= 1.5 || [3.5, 5.5, 7.25, 9.25].some((d) => Math.abs(e - (pick.lo - d / scale)) <= 1.5)))));
@@ -292,7 +300,10 @@ export function readTrussGeometry(page: DrawingPage, truss: PdfTruss): TrussGeom
         .map((w) => { const two = w.str.match(/^(\d+)-(\d+)$/); return two ? Number(two[1]) + Number(two[2]) / 16 : fisToInches(w.str); })
         .filter((v): v is number => v !== null && v > pick.span + 8)
         .find((v) => vlines.some((l) => Math.abs(l.x - pick.x) <= 8 && l.runs.some(([a, b]) => Math.abs((b - a) * scale - v) <= 0.15 && Math.abs(a - pick.lo) <= 1.5)));
-      heelByJoint[s.joint] = printed ?? dimmed ?? outer ?? snapToDimension(page, pick.span);
+      // an end that is only the bottom chord: its vertical is drawn a little longer than the lumber depth (a plate edge), the heel is the depth
+      const depth = chordDepth(truss);
+      const bare = depth !== undefined && printed === undefined && dimmed === undefined && outer === undefined && pick.span > depth + 0.2 && pick.span <= depth + 0.7 && !printedAs(pick.span) ? depth : undefined;
+      heelByJoint[s.joint] = printed ?? dimmed ?? outer ?? bare ?? snapToDimension(page, pick.span);
     }
   }
 
