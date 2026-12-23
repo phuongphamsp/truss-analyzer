@@ -474,7 +474,9 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
         // a plain label written right on another bar of the girder (more than a point nearer) is that bar's name, even where its own bar is another
         if (owns && attached.some((o) => o !== b && distBoxToBar(l.w, o) + 1 < distBoxToBar(l.w, b))) continue;
         // a label that belongs to another bar along the girder (the next truss over) does not name a bar across it
-        if (!owns && l.bar && l.bar !== gBar && l.bar.axis === gBar.axis) continue;
+        // (unless the label stands inside this very bar, along its direction, and its own bar is only a line across the text: the text names the bar it lies in)
+        const textAxis = l.w.rotated ? 'v' : 'h';
+        if (!owns && l.bar && l.bar !== gBar && l.bar.axis === gBar.axis && !(b.axis === textAxis && l.bar.axis !== textAxis && distBoxToBar(l.w, b) <= 0.3)) continue;
         // a bar that runs on past the girder has its name written in line with it, just past either end
         const across = b.axis === 'h' ? l.w.y : l.w.x;
         const along = b.axis === 'h' ? l.w.x : l.w.y;
@@ -544,13 +546,38 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       }
     }
 
+    // Bars drawn a little off the printed spacing (their centres are the middle of merged lines) can miss their position by more
+    // than the tolerance. When as many labelled bars as printed positions are left unplaced, they are placed in order, as long as
+    // the order along the girder stays the order of the positions.
+    const byOrder = new Map<number, number>();
+    if (shared) {
+      const sh = shared as { offset: number; sign: number };
+      const placed = new Map<number, number>();
+      for (const a of allAlong) {
+        const p = nearestWithin(expected, sh.sign * a * scale + sh.offset, tol);
+        if (p !== undefined) placed.set(a, p);
+      }
+      // (a bar on the other side of the girder is a truss of another run: only bars on the side of the placed ones count)
+      const leftOf = (a: number) => attached.find((b) => Math.abs(b.c - a) < 0.02)!.a0 < gBar.c - 3;
+      const sideVotes = [...placed.keys()].filter((a) => leftOf(a)).length * 2 >= placed.size;
+      const loose = allAlong.filter((a) => !placed.has(a) && leftOf(a) === sideVotes).sort((p, q) => sh.sign * (p - q));
+      const free = expected.filter((p) => ![...placed.values()].includes(p)).sort((p, q) => p - q);
+      if (loose.length > 0 && loose.length === free.length) {
+        const all = new Map(placed);
+        loose.forEach((a, i) => all.set(a, free[i]));
+        const ordered = [...all.entries()].sort((p, q) => sh.sign * (p[0] - q[0])).map((e) => e[1]);
+        if (ordered.every((p, i) => i === 0 || p > ordered[i - 1])) loose.forEach((a, i) => byOrder.set(a, free[i]));
+      }
+    }
     for (const [carried, coords] of byLabel) {
       const along = [...new Set(coords.map((c) => Math.round(c * 100) / 100))].sort((a, b) => a - b);
       let best: { hits: Array<[number, number]>; offset: number; sign: number } | null = null;
       if (shared) {
         const hits: Array<[number, number]> = [];
         for (const a of along) {
-          const p = nearestWithin(expected, shared!.sign * a * scale + shared!.offset, tol);
+          // (a position given by order only to a truss whose hung end carries about that load)
+          const q = byOrder.get(a);
+          const p = nearestWithin(expected, shared!.sign * a * scale + shared!.offset, tol) ?? (q !== undefined && fit(carried, loadsAt(g.label, q), true) <= 0.3 ? q : undefined);
           if (p !== undefined) hits.push([a, p]);
         }
         if (hits.length > 0) best = { hits, offset: shared.offset, sign: shared.sign };
