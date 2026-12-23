@@ -289,6 +289,10 @@ const wordBox = (w: LayoutWord) =>
     ? { x0: w.x - w.h, x1: w.x, y0: w.y, y1: w.y + w.w }
     : { x0: w.x, x1: w.x + w.w, y0: w.y, y1: w.y + w.h };
 
+/** upside-down text runs to the left of its origin and stands below it: the word turned back to where it is drawn */
+const asDrawn = (w: LayoutWord): LayoutWord =>
+  w.angle !== undefined && Math.cos(w.angle) < -0.99 ? { ...w, x: w.x - w.w, y: w.y - w.h } : w;
+
 function distBoxToBar(w: LayoutWord, b: Bar): number {
   const box = wordBox(w);
   const bx0 = b.axis === 'h' ? b.a0 : b.c - b.thick / 2;
@@ -708,7 +712,7 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
         // its label is the nearest one (it may stand at the far end of the bar, written across it)
         const named = labelled
           .filter((l) => l.label !== gLabel && canBeCarried(l.label))
-          .map((l) => ({ l, d: distBoxToBar(l.w, b) }))
+          .map((l) => ({ l, d: distBoxToBar(asDrawn(l.w), b) }))
           .filter((o) => o.d <= reach(10))
           .sort((p, q) => p.d - q.d)[0];
         if (named) {
