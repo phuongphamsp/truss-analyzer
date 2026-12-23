@@ -492,6 +492,13 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
         if (!owns && seriesSize(l.w.text) === 1 && l.bar && l.bar !== b && attached.includes(l.bar) && distBoxToBar(l.w, l.bar) <= distBoxToBar(l.w, b)) continue;
         if ((owns || d <= reach(crosses ? 8 : 12)) && (!best || d < best.d)) best = { label: l.label, d };
       }
+      // a bar taken by text written across it (the name of the truss at its end) is the bar of an upside-down name written along
+      // it, where that name is drawn
+      const across2 = best && labelled.some((l) => l.label === best!.label && l.w.rotated !== (b.axis === 'v') && distBoxToBar(l.w, b) <= 0.3);
+      if (across2) {
+        const along2 = labelled.find((l) => l.label !== g.label && canBeCarried(l.label) && seriesSize(l.w.text) === 1 && l.w.angle !== undefined && Math.cos(l.w.angle) < -0.99 && b.axis === 'h' && distBoxToBar(asDrawn(l.w), b) <= reach(3));
+        if (along2) return { b, label: along2.label };
+      }
       return { b, label: best?.label ?? null };
     });
 
@@ -692,6 +699,20 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
         if (Math.abs((w.x - sg.x1) * ((sg.y2 - sg.y1) / len) - (w.y - sg.y1) * ((sg.x2 - sg.x1) / len)) > reach(8)) continue;
         for (const e of [{ x: sg.x1, y: sg.y1 }, { x: sg.x2, y: sg.y2 }]) ends.push({ ...e, t: (e.x - w.x) * dir.x + (e.y - w.y) * dir.y });
       }
+      if (ends.length < 2) continue;
+      // other lines of the roof can run on in line with the girder: only the pieces that join up with the one at the label are the girder
+      const pieces: Array<[number, number]> = [];
+      for (let i = 0; i < ends.length; i += 2) pieces.push([Math.min(ends[i].t, ends[i + 1].t), Math.max(ends[i].t, ends[i + 1].t)]);
+      pieces.sort((a, b) => a[0] - b[0]);
+      const runs: Array<[number, number]> = [];
+      for (const [lo, hi] of pieces) {
+        const last = runs[runs.length - 1];
+        if (last && lo <= last[1] + reach(30)) last[1] = Math.max(last[1], hi);
+        else runs.push([lo, hi]);
+      }
+      const away = (r: [number, number]) => (r[0] > 0 ? r[0] : r[1] < 0 ? -r[1] : 0);
+      const own = runs.reduce((a, b) => (away(b) < away(a) ? b : a));
+      ends.splice(0, ends.length, ...ends.filter((e) => e.t >= own[0] && e.t <= own[1]));
       if (ends.length < 2) continue;
       const p0 = ends.reduce((a, b) => (b.t < a.t ? b : a));
       const p1 = ends.reduce((a, b) => (b.t > a.t ? b : a));

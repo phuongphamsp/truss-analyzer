@@ -80,7 +80,8 @@ async function main() {
     // a position can hold two connections (a load on the top chord and one on the bottom chord): take the one whose load is nearest the tester's
     const here = (g?.carriedTrusses ?? []).filter((x) => Math.abs((x.localX ?? 0) - position) <= 0.5);
     const wanted = num(row['Download (lb)']);
-    const c = here.sort((p, q) => Math.abs((p.downReaction ?? 0) - (wanted ?? 0)) - Math.abs((q.downReaction ?? 0) - (wanted ?? 0)))[0];
+    // (two trusses of one position with the same load, one each side of the girder: the one of the row's name)
+    const c = here.sort((p, q) => Math.abs((p.downReaction ?? 0) - (wanted ?? 0)) - Math.abs((q.downReaction ?? 0) - (wanted ?? 0)) || Number(q.instance.label.toUpperCase() === carried) - Number(p.instance.label.toUpperCase() === carried))[0];
     console.log(tag);
     check(`${tag} found`, !!g && !!c, g ? 'no connection at this position' : 'girder not found in the PDF');
     if (!g || !c) continue;
