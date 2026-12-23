@@ -407,7 +407,7 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
     const on = endTriangles.filter((m) => m.small && Math.abs(across(m) - gBar.c) <= 1.5 + gBar.thick / 2 && alongOf(m) >= gBar.a0 - 2 && alongOf(m) <= gBar.a1 + 2);
     // (the one beside the label of the girder: further along its bar lie the ends of other trusses)
     const own = labelWords.filter((w) => baseLabel(w.text).toUpperCase() === girder);
-    const beside = on.filter((m) => own.some((w) => Math.hypot(w.x - m.x, w.y - m.y) <= reach(8)));
+    const beside = on.filter((m) => own.map(asDrawn).some((w) => Math.hypot(w.x - m.x, w.y - m.y) <= reach(8)));
     if (beside.length !== 1) return null;
     const t = alongOf(beside[0]);
     // the trusses hang on one side of the girder: the bars that start at its line and run to that side, each side judged alone
@@ -419,7 +419,11 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       return mine.length >= 2 && (below === 0 || below === mine.length) ? (below > 0 ? -1 : 1) : 0;
     });
     const found = verdicts.filter((v) => v !== 0);
-    return found.length === 1 ? (found[0] as 1 | -1) : null;
+    if (found.length > 0) return found.length === 1 ? (found[0] as 1 | -1) : null;
+    // too few bars start at the girder to tell its side: a triangle at one end of the girder bar marks that end as the left one
+    if (Math.abs(t - gBar.a0) <= 2.5) return 1;
+    if (Math.abs(t - gBar.a1) <= 2.5) return -1;
+    return null;
   };
   const hintFor = (girder: string, gBar: Bar) =>
     directionHint(
