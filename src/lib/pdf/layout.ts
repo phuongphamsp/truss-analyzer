@@ -334,12 +334,45 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
   const labelWords = layout.words.filter((w) => labels.has(baseLabel(w.text).toUpperCase()));
   const connectors = layout.words.filter((w) => CONNECTOR.test(w.text) && !labels.has(w.text.toUpperCase()));
 
+  // A bar is merged from every line in line with it, so a short girder can grow along a wall that runs on from it and take the
+  // thickness of a line far away. At a girder's label the bar is read again from the lines that run side by side there.
+  const pieces = new Map<string, Bar>();
+  const pieceAt = (b: Bar, w: LayoutWord, minLength: number): Bar => {
+    const along = b.axis === 'h' ? [w.x, w.x + (w.rotated ? 0 : w.w)] : [w.y, w.y + (w.rotated ? w.w : 0)];
+    const at = (along[0] + along[1]) / 2;
+    const lines = layout.segments
+      .filter((g) => segLen(g) >= BAR_MIN_LENGTH && (b.axis === 'h' ? isH(g) : isV(g)))
+      .map((g) => ({ c: b.axis === 'h' ? g.y1 : g.x1, a0: b.axis === 'h' ? Math.min(g.x1, g.x2) : Math.min(g.y1, g.y2), a1: b.axis === 'h' ? Math.max(g.x1, g.x2) : Math.max(g.y1, g.y2) }))
+      .filter((l) => Math.abs(l.c - b.c) <= b.thick / 2 + 0.01 && l.a0 >= b.a0 - 0.01 && l.a1 <= b.a1 + 0.01);
+    const cuts = [...new Set(lines.flatMap((l) => [l.a0, l.a1]))].sort((p, q) => p - q);
+    const runs: Array<{ a0: number; a1: number; lo: number; hi: number }> = [];
+    for (let i = 0; i + 1 < cuts.length; i++) {
+      const on = lines.filter((l) => l.a0 <= cuts[i] + 0.01 && l.a1 >= cuts[i + 1] - 0.01).map((l) => l.c);
+      if (on.length === 0) continue;
+      const lo = Math.min(...on);
+      const hi = Math.max(...on);
+      const last = runs[runs.length - 1];
+      if (last && cuts[i] <= last.a1 + 1 && Math.abs(hi - lo - (last.hi - last.lo)) <= 0.1) last.a1 = cuts[i + 1];
+      else runs.push({ a0: cuts[i], a1: cuts[i + 1], lo, hi });
+    }
+    const here = runs.find((r) => at >= r.a0 && at <= r.a1);
+    // only a piece clearly thinner than the merged bar, and still long enough for the girder's hanger positions
+    if (!here || here.hi - here.lo < MIN_THICK || b.thick - (here.hi - here.lo) < 0.5 || here.a1 - here.a0 < minLength) return b;
+    const key = `${b.axis} ${b.c} ${here.a0} ${here.a1}`;
+    if (!pieces.has(key)) pieces.set(key, { axis: b.axis, c: (here.lo + here.hi) / 2, a0: here.a0, a1: here.a1, thick: here.hi - here.lo });
+    return pieces.get(key)!;
+  };
+
   /** the bars a truss label may annotate, best first: near the label, thickness close to the truss's plies */
   const barsOf = (w: LayoutWord, ply: number, minLength = 0): Bar[] => {
     const want = (ply * 1.5) / scale;
     const found: Array<{ bar: Bar; score: number }> = [];
-    for (const b of bars) {
-      if (b.thick < MIN_THICK) continue; // dimension lines and brackets are single lines
+    const name = baseLabel(w.text).toUpperCase();
+    const hung = girders.get(name);
+    const span = hung && hung.length > 1 ? ((hung[hung.length - 1] - hung[0]) / scale) * 0.9 : 0;
+    for (const whole of bars) {
+      if (whole.thick < MIN_THICK) continue; // dimension lines and brackets are single lines
+      const b = hung ? pieceAt(whole, w, span) : whole;
       const d = distBoxToBar(w, b);
       if (d > reach(8)) continue;
       // text runs along the bar it names: rotated text names a vertical bar
