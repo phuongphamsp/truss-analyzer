@@ -150,8 +150,11 @@ export function pdfToGirderGroups(job: PdfJob, links: LayoutLinks): GirderGroup[
       if (support && ct && support.chord === 'BC' && slope > 0) {
         return { heel: Math.round(((ACTUAL[ct.botChord?.size ?? '2x4']?.[1] ?? 3.5) / Math.cos((slope * Math.PI) / 180)) * 1000) / 1000, slope };
       }
-      // a truss hung from both chords at one end: its bottom chord ends square, as high as the chord
-      if (!drawn && support && ct && support.chord === 'BC' && ct.supports.some((x) => isHungEnd(x) && x.chord === 'TC')) {
+      // a truss hung from both chords at one end: its bottom chord ends square, as high as the chord. With no vertical standing
+      // at that end, what is read there is the gap up to the top chord, not a heel; with one, the drawn height stands (tester)
+      const g = ct?.geometry;
+      const endWeb = !!support && !!g && g.webs.some((w) => (support.joint === ct?.leftJoint ? w.left <= 1.5 : g.span === undefined || g.span - w.right <= 1.5));
+      if (support && ct && support.chord === 'BC' && ct.supports.some((x) => (isHungEnd(x) || isUpliftHungEnd(x)) && x.chord === 'TC') && (!drawn || !endWeb)) {
         return { heel: ACTUAL[ct.botChord?.size ?? '2x4']?.[1] ?? 3.5, slope: 0 };
       }
       return { heel: drawn, slope: 0 };
