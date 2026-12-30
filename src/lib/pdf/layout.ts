@@ -483,6 +483,26 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
   const seen = new Set<string>();
   const connections: LayoutConnection[] = [];
 
+  /** The name written at a short piece of a merged bar: the lines of a truss that end on the girder. */
+  const stubName = (b: Bar, gBar: Bar, girder: string): string | null => {
+    const v = b.axis === 'v';
+    const lines = layout.segments
+      .filter((s) => segLen(s) >= BAR_MIN_LENGTH && (v ? isV(s) : isH(s)) && Math.abs((v ? s.x1 : s.y1) - b.c) <= b.thick / 2 + 0.01)
+      .map((s) => ({ c: v ? s.x1 : s.y1, a0: v ? Math.min(s.y1, s.y2) : Math.min(s.x1, s.x2), a1: v ? Math.max(s.y1, s.y2) : Math.max(s.x1, s.x2) }));
+    for (const end of ['a0', 'a1'] as const) {
+      const meet = lines.filter((l) => Math.abs(l[end] - gBar.c) <= 0.3);
+      const cs = meet.map((l) => l.c);
+      const thick = Math.max(...cs) - Math.min(...cs);
+      if (meet.length < 2 || thick < MIN_THICK || b.thick - thick < 2) continue;
+      const stub: Bar = { axis: b.axis, c: (Math.max(...cs) + Math.min(...cs)) / 2, a0: Math.min(...meet.map((l) => l.a0)), a1: Math.max(...meet.map((l) => l.a1)), thick };
+      const named = labelled.filter(
+        (l) => l.label !== girder && canBeCarried(l.label) && seriesSize(l.w.text) === 1 && l.w.rotated === v && Math.abs(thick - (plyOf(l.label) * 1.5) / scale) <= 0.2 && distBoxToBar(l.w, stub) <= 0.5
+      );
+      if (named.length === 1) return named[0].label;
+    }
+    return null;
+  };
+
   for (const g of labelled.filter((l) => girders.has(l.label) && l.bar)) {
     const gBar = g.bar!;
     const expected = girders.get(g.label)!;
@@ -504,6 +524,10 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       const crosses = b.a0 < gBar.c - 3 && b.a1 > gBar.c + 3;
       // a line running far beyond the length of the hanger bars (a wall) takes only a label that stands near the girder
       const long = !crosses && typical > 0 && b.a1 - b.a0 > typical * 4;
+      // A short truss drawn in line with a wall is merged into its bar, which then seems to run on past the girder. The truss's
+      // own two lines end on the girder, clearly closer together than the merged bar is thick, and its name stands at them.
+      const own = crosses ? stubName(b, gBar, g.label) : null;
+      if (own) return { b, label: own };
       let best: { label: string; d: number } | null = null;
       for (const l of labelled) {
         if (l.label === g.label) continue;
