@@ -563,6 +563,20 @@ export function linkLayout(layout: LayoutPage, job: PdfJob): LayoutLinks {
       return { b, label: best?.label ?? null };
     });
 
+    // No bar of this girder is named: names written upside down are boxed on the wrong side of their bars. Where such a name
+    // is drawn it stands at the far end of its bar.
+    if (sides.every((s) => !s.label)) {
+      for (const s of sides) {
+        const names = new Set(
+          labelled
+            .filter((l) => l.label !== g.label && canBeCarried(l.label) && seriesSize(l.w.text) === 1 && l.w.angle !== undefined && Math.cos(l.w.angle) < -0.99)
+            .filter((l) => s.b.axis === 'h' && distBoxToBar(asDrawn(l.w), s.b) <= reach(3))
+            .map((l) => l.label)
+        );
+        if (names.size === 1) s.label = [...names][0];
+      }
+    }
+
     const byLabel = new Map<string, number[]>();
     for (const s of sides) if (s.label) byLabel.set(s.label, [...(byLabel.get(s.label) ?? []), s.b.c]);
 
